@@ -445,15 +445,15 @@ class RemoteMappingNotFound(KapowarrException):
 
 class RemoteMappingInvalid(KapowarrException):
     """
-    A folder is a parent or child of an existing mapping folder,
-    which is not allowed
+    A folder is a parent or child of an existing mapping folder or it isn't an
+    absolute path, which is not allowed
     """
 
     def __init__(self, folder: str) -> None:
         self.folder = folder
         LOGGER.warning(
-            "The mapped folder is a parent or child of an existing mapped folder, "
-            f"which is not allowed: {folder}")
+            "The mapped folder is a parent or child of an existing mapped folder "
+            f"or isn't an absolute path, which is not allowed: {folder}")
         return
 
     @property

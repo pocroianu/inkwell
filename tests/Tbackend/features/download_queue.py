@@ -22,6 +22,7 @@ from backend.implementations.download_clients.DDL import DDLDownload
 from backend.implementations.download_clients.Torrent import TorrentDownload
 from backend.implementations.external_client_manager import (
     BaseTorrentClient, ExternalClients)
+from backend.implementations.remote_mapping import RemoteMappings
 from backend.implementations.torrent_file import parse_torrent, public_links
 from backend.internals.db import commit, get_db
 from backend.internals.server import AddedToQueueEvent
@@ -758,6 +759,23 @@ class adding_to_client(QueueTestCase):
         self.assertEqual(self.history(), [True])
         self.assertEqual(len(self.client.add_requests), 1)
         self.assert_torrent_untouched()
+
+    def test_mapped_download_folder(self):
+        """Also when the folder is stored without a slash at the end, like the
+        default value was."""
+        RemoteMappings.add(1, '/data/torrents', self.download_folder)
+        for folder in (self.download_folder, self.download_folder + '/'):
+            with self.subTest(folder=folder):
+                self.settings._Settings__store({'download_folder': folder})
+                self.client.torrents.clear()
+                self.grab()
+                self.wait_for(lambda: self.client.add_requests)
+                self.assertIn(
+                    b'name="savepath"\r\n\r\n/data/torrents/\r\n',
+                    self.client.add_requests[-1]
+                )
+                self.stop_queue()
+                self.client.requests.clear()
 
     def test_same_release_twice(self):
         self.assertEqual(len(self.grab()), 1)
