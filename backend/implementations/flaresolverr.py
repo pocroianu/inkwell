@@ -4,21 +4,17 @@ from __future__ import annotations
 
 from asyncio import Semaphore
 from time import time
-from typing import TYPE_CHECKING, Any, Dict, Mapping, Tuple, Union
+from typing import Any, Dict, Mapping, Tuple, Union
 from urllib.parse import urlparse
 
 from aiohttp import ClientError
 from requests import RequestException
 
 from backend.base.definitions import Constants, ProxyType, StatusType
-from backend.base.helpers import Session
+from backend.base.helpers import AsyncSession, Session
 from backend.base.logging import LOGGER
 from backend.internals.settings import Settings
 from backend.internals.status import StatusHandlers
-
-if TYPE_CHECKING:
-    from backend.base.helpers import AsyncSession
-
 
 class FSCache:
     cookie_mapping: Dict[str, Tuple[str, float]] = {}

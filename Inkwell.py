@@ -62,11 +62,14 @@ def _main(
         NoReturn: Exit code 0 means to shutdown.
         Exit code 131 or higher means to restart with possibly special reasons.
     """
+    from backend.base.archives import (ArchiveToolMissing,
+                                       is_archive_tool_installed)
     from backend.base.custom_exceptions import InvalidKeyValue
     from backend.base.definitions import ProxyType
     from backend.base.helpers import (apply_proxy, build_proxy_url,
                                       check_min_python_version)
     from backend.base.logging import LOGGER, setup_logging
+    from backend.base.security import ENV_ALLOW_NO_AUTH
     from backend.features.download_queue import DownloadHandler
     from backend.features.tasks import TaskHandler
     from backend.implementations.download_client_manager import DownloadClients
@@ -128,6 +131,21 @@ def _main(
                 raise ValueError("Invalid temp downloads folder value")
 
         settings = s.get_settings()
+
+        if s.is_setup_required():
+            LOGGER.warning(
+                "No password is set. Open the web-UI to set one. "
+                "Until then, the API refuses all requests."
+            )
+        elif not settings.auth_password:
+            LOGGER.warning(
+                "NO PASSWORD IS SET and %s is enabled: everyone that can reach "
+                "Inkwell has full control over it",
+                ENV_ALLOW_NO_AUTH
+            )
+
+        if not is_archive_tool_installed():
+            LOGGER.warning("%s", ArchiveToolMissing())
 
         if settings.proxy_type != ProxyType.NONE:
             proxy_url = build_proxy_url(

@@ -80,6 +80,63 @@ class Constants:
     shared as a string
     """
 
+    MIN_PASSWORD_LENGTH = 8
+    "The minimum length of the password of the web-UI"
+
+    LOGIN_MAX_ATTEMPTS = 10
+    "The amount of failed login attempts allowed per client within the window"
+
+    LOGIN_ATTEMPT_WINDOW = 300.0 # seconds
+    "How long a failed login attempt counts for"
+
+    MAX_REQUEST_SIZE = 8 * 1024 ** 2 # bytes
+    "The maximum size of the body of a request"
+
+    MAX_DB_UPLOAD_SIZE = 1024 ** 3 # bytes
+    "The maximum size of the body of a request that uploads a database"
+
+    WS_PUT_TIMEOUT = 0.5 # seconds
+    """
+    How long a sub-process waits on a full websocket queue before dropping
+    the event
+    """
+
+    ARCHIVE_TOOL = "bsdtar"
+    "The executable that reads RAR archives. Part of libarchive."
+
+    ARCHIVE_TOOL_PACKAGE = "libarchive-tools"
+    "The Debian package that supplies the archive tool"
+
+    ARCHIVE_MAX_ENTRIES = 200_000
+    "The maximum amount of files and folders in an archive"
+
+    ARCHIVE_MAX_SIZE = 256 * 1024 ** 3 # bytes
+    "The maximum size of an archive once extracted"
+
+    ARCHIVE_MAX_RATIO = 100
+    "How many times larger an archive may become when it's extracted"
+
+    ARCHIVE_RATIO_FREE_SIZE = 1024 ** 3 # bytes
+    "The size until which the ratio of an archive isn't checked"
+
+    ARCHIVE_DISK_RESERVE = 256 * 1024 ** 2 # bytes
+    "The free disk space that should always be left when extracting"
+
+    ARCHIVE_LIST_TIMEOUT = 600.0 # seconds
+    "How long listing the contents of an archive may take"
+
+    ARCHIVE_MIN_SPEED = 1024 ** 2 # bytes per second
+    """
+    The minimum speed at which an archive should be read, which determines the
+    maximum time that extracting may take
+    """
+
+    REMOVED_TARGET_FORMATS = ("cbr", "rar")
+    "Formats that Kapowarr could convert to but Inkwell can't"
+
+    METADATA_MAX_SIZE = 10 * 1024 ** 2 # bytes
+    "The maximum size of a metadata file"
+
     MAX_FILENAME_LENGTH = 255
     "The maximum amount of characters that a filename is allowed to be"
 
@@ -111,6 +168,9 @@ class Constants:
 
     CV_SITE_URL = "https://comicvine.gamespot.com"
     "The base URL of ComicVine"
+
+    CV_IMAGE_SOURCES = "https://*.gamespot.com https://*.comicvine.com"
+    "The CSP sources of where the covers of ComicVine are hosted"
 
     CV_API_URL = "https://comicvine.gamespot.com/api"
     "The base URL of the ComicVine API"
@@ -658,16 +718,6 @@ class DownloadState(BaseEnum):
     "Download was removed from queue"
     SHUTDOWN_STATE = "shutting down"
     "Download was stopped because Inkwell is shutting down"
-
-
-RAR_EXECUTABLES = {
-    OSType.LINUX: "rar_linux_64",
-    OSType.MACOS: "rar_bsd_64",
-    OSType.WINDOWS: "rar_windows_64.exe"
-}
-"""
-A mapping of the OS to the rar executable to use
-"""
 
 
 # region TypedDicts

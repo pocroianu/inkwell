@@ -10,7 +10,7 @@ from asyncio import run
 from datetime import datetime, timedelta
 from functools import lru_cache
 from io import BytesIO
-from os.path import dirname, exists, isdir, relpath
+from os.path import abspath, dirname, exists, isdir, join, relpath
 from re import IGNORECASE, compile
 from time import time
 from typing import Any, Dict, List, Mapping, Set, Tuple, Union
@@ -176,7 +176,10 @@ class Issue:
         """
         converted_value = value
 
-        if from_public and key not in ('monitored',):
+        if (
+            key not in IssueData.__dataclass_fields__
+            or from_public and key not in ('monitored',)
+        ):
             raise KeyNotFound(key)
 
         if key == 'monitored' and not isinstance(converted_value, bool):
@@ -209,7 +212,7 @@ class Issue:
         cursor = get_db()
         for key, value in formatted_data.items():
             cursor.execute(
-                f"UPDATE issues SET {key} = ? WHERE id = ?;",
+                f"UPDATE issues SET {key} = ? WHERE id = ?;", # nosec B608 # key is checked by __format_value
                 (value, self.id)
             )
 
@@ -588,7 +591,7 @@ class Volume:
         cursor = get_db()
         for key, value in formatted_data.items():
             cursor.execute(
-                f"UPDATE volumes SET {key} = ? WHERE id = ?;",
+                f"UPDATE volumes SET {key} = ? WHERE id = ?;", # nosec B608 # key is checked by __format_value
                 (value, self.id)
             )
 
@@ -767,6 +770,11 @@ class Volume:
         volume_data = self.get_data()
         root_folder = RootFolders()[volume_data.root_folder]
         current_volume_folder = volume_data.folder
+        if new_volume_folder and abspath(
+            join(root_folder, new_volume_folder)
+        ) == current_volume_folder:
+            return
+
         new_volume_folder = generate_volume_folder_path(
             root_folder, volume_data, new_volume_folder
         )
@@ -907,7 +915,7 @@ class Library:
         if isinstance(filter, LibraryFilter):
             sql_filter = filter.value
         elif isinstance(filter, int):
-            sql_filter = f"WHERE comicvine_id = {filter}"
+            sql_filter = "WHERE comicvine_id = :comicvine_id"
         else:
             sql_filter = ''
 
@@ -951,7 +959,8 @@ class Library:
             FROM volumes
             {sql_filter}
             ORDER BY {sort.value};
-            """
+            """, # nosec B608 # only constants from enums are inserted
+            {"comicvine_id": filter} if isinstance(filter, int) else {}
         ).fetchalldict()
 
         return volumes

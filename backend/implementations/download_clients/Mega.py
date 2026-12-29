@@ -146,7 +146,7 @@ class MegaCrypto:
     def ecb_decrypt(data: bytes, key: Sequence[int]) -> bytes:
         cipher = Cipher(
             algorithms.AES(MegaCrypto.a32_to_bytes(key)),
-            modes.ECB()
+            modes.ECB() # nosec B305 # required by the protocol of Mega
         )
         decryptor = cipher.decryptor()
         return decryptor.update(data) + decryptor.finalize()
@@ -155,7 +155,7 @@ class MegaCrypto:
     def ecb_encrypt(data: bytes, key: Sequence[int]) -> bytes:
         cipher = Cipher(
             algorithms.AES(MegaCrypto.a32_to_bytes(key)),
-            modes.ECB()
+            modes.ECB() # nosec B305 # required by the protocol of Mega
         )
         encryptor = cipher.encryptor()
         return encryptor.update(data) + encryptor.finalize()

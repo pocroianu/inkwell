@@ -12,7 +12,7 @@ from backend.base.definitions import (ApiResponse, BrokenClientReason,
                                       DownloadService, DownloadType,
                                       EnqueuingDownloadFailureReason,
                                       InvalidDatabaseReason, KapowarrException)
-from backend.base.logging import LOGGER
+from backend.base.logging import LOGGER, mask_sensitive_values
 
 
 # region REST responses
@@ -31,6 +31,16 @@ class BadRequest(KapowarrException):
     def api_response(self) -> ApiResponse:
         return {
             'code': 400,
+            'error': self.__class__.__name__,
+            'result': {}
+        }
+
+
+class RequestTooLarge(KapowarrException):
+    @property
+    def api_response(self) -> ApiResponse:
+        return {
+            'code': 413,
             'error': self.__class__.__name__,
             'result': {}
         }
@@ -63,6 +73,54 @@ class ApiKeyInvalid(KapowarrException):
             'code': 401,
             'error': self.__class__.__name__,
             'result': {}
+        }
+
+
+class SetupRequired(KapowarrException):
+    "A password needs to be set before anything can be used"
+
+    @property
+    def api_response(self) -> ApiResponse:
+        return {
+            'code': 401,
+            'error': self.__class__.__name__,
+            'result': {}
+        }
+
+
+class SetupAlreadyDone(KapowarrException):
+    "The initial setup can only be done once"
+
+    @property
+    def api_response(self) -> ApiResponse:
+        return {
+            'code': 403,
+            'error': self.__class__.__name__,
+            'result': {}
+        }
+
+
+class TooManyLoginAttempts(KapowarrException):
+    "The client failed to log in too many times"
+
+    def __init__(self, retry_after: int) -> None:
+        """Create the exception.
+
+        Args:
+            retry_after (int): The amount of seconds until the client is allowed
+                to try again.
+        """
+        self.retry_after = retry_after
+        return
+
+    @property
+    def api_response(self) -> ApiResponse:
+        return {
+            'code': 429,
+            'error': self.__class__.__name__,
+            'result': {
+                'retry_after': self.retry_after
+            }
         }
 
 
@@ -112,7 +170,7 @@ class InvalidKeyValue(KapowarrException):
             LOGGER.warning(
                 "This key in the API request has an invalid value: "
                 "%s = %s",
-                key, value
+                key, mask_sensitive_values({key: value})[key]
             )
         return
 

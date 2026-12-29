@@ -7,13 +7,16 @@ Also handling startup types and the websocket.
 
 from __future__ import annotations
 
-from multiprocessing import SimpleQueue
-from os import urandom
+import select
+from json import dumps, loads
+from multiprocessing import Pipe
+from os import name as os_name, read, set_blocking, urandom, write
 from threading import Thread, Timer
-from typing import (TYPE_CHECKING, Any, Callable, Dict, Iterable,
+from time import monotonic, sleep
+from typing import (TYPE_CHECKING, Any, Callable, Dict, Iterable, Iterator,
                     List, Mapping, Type, TypeVar, Union)
 
-from flask import Flask, render_template, request
+from flask import Flask, Response, render_template, request
 from flask.json.provider import DefaultJSONProvider
 from flask_socketio import SocketIO
 from socketio import PubSubManager, Server as SocketIOServer
@@ -23,13 +26,16 @@ from werkzeug.middleware.dispatcher import DispatcherMiddleware
 
 from backend.base.custom_exceptions import (ApiKeyInvalid, BadRequest,
                                             InternalError, MethodNotAllowed,
-                                            NotFound, PasswordInvalid)
+                                            NotFound, PasswordInvalid,
+                                            RequestTooLarge)
 from backend.base.definitions import (Constants, KapowarrException, StartType,
                                       StartTypeHandler, WebSocketEvent,
                                       WebSocketEventType)
 from backend.base.files import folder_path
 from backend.base.helpers import Singleton, return_api
 from backend.base.logging import LOGGER, setup_logging
+from backend.base.security import (get_client_ip, get_security_headers,
+                                   is_origin_allowed)
 from backend.internals.db import (DBConnectionManager, close_db,
                                   set_db_location,
                                   setup_db_adapters_and_converters)
@@ -98,6 +104,7 @@ class Server(metaclass=Singleton):
             static_url_path='/static'
         )
         app.config['SECRET_KEY'] = urandom(32)
+        app.config['MAX_CONTENT_LENGTH'] = Constants.MAX_REQUEST_SIZE
 
         json_provider = DefaultJSONProvider(app)
         json_provider.sort_keys = False
@@ -119,6 +126,10 @@ class Server(metaclass=Singleton):
         def method_not_allowed(e):
             return return_api(**MethodNotAllowed().api_response)
 
+        @app.errorhandler(413)
+        def request_too_large(e):
+            return return_api(**RequestTooLarge().api_response)
+
         @app.errorhandler(500)
         def internal_error(e):
             return return_api(**InternalError().api_response)
@@ -126,13 +137,21 @@ class Server(metaclass=Singleton):
         @app.errorhandler(KapowarrException)
         def inkwell_exception(e: KapowarrException):
             if isinstance(e, (ApiKeyInvalid, PasswordInvalid)):
-                ip = request.environ.get(
-                    'HTTP_X_FORWARDED_FOR',
-                    request.remote_addr
+                LOGGER.warning(
+                    'Unauthorised request from %s',
+                    get_client_ip(request.environ)
                 )
-                LOGGER.warning(f'Unauthorised request from {ip}')
 
             return return_api(**e.api_response)
+
+        @app.after_request
+        def add_security_headers(response: Response) -> Response:
+            for key, value in get_security_headers().items():
+                response.headers.setdefault(key, value)
+            if response.is_json:
+                # Responses can contain credentials
+                response.headers.setdefault('Cache-Control', 'no-store')
+            return response
 
         # Add endpoints
         app.register_blueprint(ui)
@@ -146,24 +165,24 @@ class Server(metaclass=Singleton):
         ws.init_app(
             app,
             path=f'{Constants.API_PREFIX}/socket.io',
-            cors_allowed_origins='*',
+            cors_allowed_origins=is_origin_allowed,
+            cors_credentials=False,
             async_mode='threading',
-            client_manager=MPWebSocketQueue(SimpleQueue(), write_only=False)
+            client_manager=MPWebSocketQueue(EventPipe(), write_only=False)
         )
+        # Needs to run before anything is able to emit an event
+        ws.start_listener()
 
         @ws.on('connect')
         def auth_ws(auth_payload: Any) -> bool:
             if not (
                 isinstance(auth_payload, dict)
-                and 'api_key' in auth_payload
-                and isinstance(auth_payload['api_key'], str)
-                and auth_payload['api_key'] == Settings().sv.api_key
+                and Settings().is_api_key_valid(auth_payload.get('api_key'))
             ):
-                ip = request.environ.get(
-                    'HTTP_X_FORWARDED_FOR',
-                    request.remote_addr
+                LOGGER.warning(
+                    'Unauthorised request from %s',
+                    get_client_ip(request.environ)
                 )
-                LOGGER.warning(f'Unauthorised request from {ip}')
                 return False
 
             return True
@@ -202,15 +221,14 @@ class Server(metaclass=Singleton):
             _dispatcher=dispatcher,
             host=host,
             port=port,
-            threads=Constants.HOSTING_THREADS
+            threads=Constants.HOSTING_THREADS,
+            max_request_body_size=Constants.MAX_DB_UPLOAD_SIZE,
+            # We only use these headers after checking the IP address
+            clear_untrusted_proxy_headers=False,
+            ident=None
         )
 
-        ws = WebSocket()
-
         LOGGER.info(f'Inkwell running on http://{host}:{port}{self.url_base}')
-        # Start WebSocket thread (don't lazily start)
-        ws.server.manager_initialized = True
-        ws.server.manager.initialize()
         # Start Waitress
         self.server.run()
 
@@ -334,33 +352,124 @@ class Server(metaclass=Singleton):
 
 
 # region Websocket
+class EventPipe:
+    """
+    A queue to send websocket events from sub-processes to the main process.
+    Putting something on the queue never blocks for long: when the pipe stays
+    full, the event is dropped.
+
+    Every event is one line of JSON. Lines are written atomically, so multiple
+    processes can write without needing a lock (which would be held forever if
+    a process is killed at the wrong moment).
+    """
+
+    def __init__(self) -> None:
+        self._reader, self._writer = Pipe(duplex=False)
+        if os_name != 'nt':
+            set_blocking(self._writer.fileno(), False)
+        return
+
+    def put(
+        self,
+        data: Dict[str, Any],
+        timeout: float = Constants.WS_PUT_TIMEOUT
+    ) -> bool:
+        """Put data on the queue.
+
+        Args:
+            data (Dict[str, Any]): The data. Needs to be JSON serialisable.
+            timeout (float, optional): The amount of seconds to wait for space
+                if the queue is full.
+                Defaults to Constants.WS_PUT_TIMEOUT.
+
+        Returns:
+            bool: Whether the data is on the queue. Otherwise, it's dropped.
+        """
+        line = dumps(data).encode() + b'\n'
+        if os_name == 'nt':
+            self._writer.send_bytes(line)
+            return True
+
+        if len(line) > select.PIPE_BUF:
+            # Not possible to write atomically
+            return False
+
+        fd = self._writer.fileno()
+        deadline = monotonic() + timeout
+        while True:
+            try:
+                write(fd, line)
+                return True
+
+            except BlockingIOError:
+                if monotonic() >= deadline:
+                    return False
+                sleep(0.01)
+
+    def listen(self) -> Iterator[Dict[str, Any]]:
+        """Get the data that is put on the queue. Waits for new data.
+
+        Yields:
+            Iterator[Dict[str, Any]]: The data. Invalid data is skipped.
+        """
+        buffer = b''
+        while True:
+            if os_name == 'nt':
+                buffer += self._reader.recv_bytes()
+            else:
+                buffer += read(self._reader.fileno(), 65536)
+
+            *lines, buffer = buffer.split(b'\n')
+            for line in lines:
+                try:
+                    data = loads(line)
+                except ValueError:
+                    LOGGER.debug("Skipping invalid websocket event")
+                    continue
+                if isinstance(data, dict):
+                    yield data
+
+
 class MPWebSocketQueue(PubSubManager):
+    """
+    The main process sends events directly to the clients. Sub-processes send
+    them to the main process using the queue.
+    """
     name = 'mp_queue'
 
     def __init__(
         self,
-        queue: SimpleQueue[Dict[str, Any]],
+        queue: EventPipe,
         write_only: bool = False,
         channel='flask-socketio',
         logger=None
     ) -> None:
         super().__init__(channel, write_only, logger)
         self.queue = queue
+        self.thread: Union[Thread, None] = None
         return
 
     def initialize(self):
+        if self.thread is not None:
+            # There should only be one listener
+            return
+
         super().initialize()
         if not self.write_only:
             self.thread.name = "WebSocketQueueThread"
+        return
 
     def _publish(self, data: Dict[str, Any]):
-        self.queue.put(data)
+        # Only the main process listens to the queue, so it
+        # doesn't have to publish anything.
+        if self.write_only:
+            self.queue.put(data)
         return
 
     def _listen(self):
-        while True:
-            result = self.queue.get()
-            yield result
+        # The thread of PubSubManager catches exceptions in the handling of a
+        # message, and calls this again if reading fails.
+        return self.queue.listen()
 
 
 class WebSocket(SocketIO, metaclass=Singleton):
@@ -371,36 +480,50 @@ class WebSocket(SocketIO, metaclass=Singleton):
     def client_manager(self) -> MPWebSocketQueue:
         return self.server_options['client_manager']
 
+    def start_listener(self) -> None:
+        """
+        Start the thread that forwards the events of sub-processes to the
+        clients. By default, that would only happen once a client connects.
+        """
+        self.server.manager_initialized = True
+        self.client_manager.initialize()
+        return
+
     def disconnect_all(self) -> None:
         """Disconnect all clients from the default namespace"""
-        for sid, _ in self.client_manager.get_participants('/', None):
+        for sid, _ in list(self.client_manager.get_participants('/', None)):
             self.client_manager.disconnect(sid, '/')
         return
 
     def emit(self, event: WebSocketEvent) -> None: # type: ignore
-        """Emit an event.
+        """Emit an event. Never raises an exception and never blocks for long,
+        because updating the web-UI should not influence what is being done.
 
         Args:
             event (WebSocketEvent): The event to emit.
         """
         cm = self.client_manager
 
-        if not cm.write_only:
-            super().emit(
-                event.get_type().value,
-                event.get_body()
-            )
+        try:
+            if not cm.write_only:
+                super().emit(
+                    event.get_type().value,
+                    event.get_body()
+                )
 
-        else:
-            message = {
-                'method': 'emit',
-                'event': event.get_type().value,
-                'data': event.get_body(),
-                'namespace': '/',
-                'host_id': cm.host_id
-            }
-            cm._handle_emit(message)
-            cm._publish(message)
+            else:
+                cm._publish({
+                    'method': 'emit',
+                    'event': event.get_type().value,
+                    'data': event.get_body(),
+                    'namespace': '/',
+                    'host_id': cm.host_id
+                })
+
+        except Exception:
+            LOGGER.exception(
+                "Failed to emit websocket event %s: ", event.get_type().value
+            )
 
         return
 
@@ -783,7 +906,7 @@ def setup_process(
     log_folder: Union[str, None],
     log_file: Union[str, None],
     db_folder: Union[str, None],
-    ws_queue: SimpleQueue
+    ws_queue: EventPipe
 ) -> Callable[[], AppContext]:
     setup_logging(log_folder, log_file, log_level, do_rollover=False)
     set_db_location(db_folder)

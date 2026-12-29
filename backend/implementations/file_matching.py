@@ -470,7 +470,7 @@ def set_file_matching(volume_id: int, matches: List[FileMatch]) -> None:
                 DELETE FROM issues_files
                 WHERE file_id = ?
                     AND issue_id NOT IN ({','.join(['?'] * len(file_match["issue_ids"]))})
-                """,
+                """, # nosec B608 # only placeholders are inserted
                 (file_id, *file_match["issue_ids"])
             )
 

@@ -7,15 +7,16 @@ Generic functions and classes
 from __future__ import annotations
 
 from asyncio import sleep
-from base64 import urlsafe_b64encode
+from base64 import urlsafe_b64decode, urlsafe_b64encode
 from datetime import datetime
 from functools import lru_cache
 from hashlib import pbkdf2_hmac
+from hmac import compare_digest
 from multiprocessing.pool import Pool
 from os import cpu_count, environ, sep
 from os.path import basename, dirname, exists, isfile, join
 from re import compile
-from subprocess import run
+from secrets import token_bytes
 from sys import base_exec_prefix, executable, maxsize, platform, version_info
 from threading import current_thread
 from typing import (TYPE_CHECKING, Any, Callable, Collection, Dict, Iterable,
@@ -31,16 +32,20 @@ from requests.adapters import HTTPAdapter, Retry
 from urllib3 import __version__ as urllib3_version
 
 from backend.base.custom_exceptions import ClientNotWorking, CredentialInvalid
-from backend.base.definitions import (RAR_EXECUTABLES, BrokenClientReason,
-                                      Constants, OSType, ProxyType, T, U)
+from backend.base.definitions import (BrokenClientReason, Constants, OSType,
+                                      ProxyType, T, U)
 from backend.base.logging import LOGGER, get_log_filepath
 
 if TYPE_CHECKING:
-    from multiprocessing import SimpleQueue
     from multiprocessing.pool import IMapIterator
-    from subprocess import CompletedProcess
 
     from flask.ctx import AppContext
+
+    from backend.internals.server import EventPipe
+
+_HASH_ALGORITHM = "pbkdf2_sha256"
+_HASH_ROUNDS = 600_000
+_LEGACY_HASH_ROUNDS = 100_000
 
 
 # region System
@@ -199,24 +204,6 @@ def get_version_from_pyproject(filepath: str) -> str:
             raise RuntimeError("Version not found in pyproject.toml")
 
 
-def run_rar(args: List[str]) -> CompletedProcess[str]:
-    """Run rar executable. Platform is taken care of inside function.
-
-    Args:
-        args (List[str]): The arguments to give to the executable.
-
-    Raises:
-        KeyError: Platform not supported.
-
-    Returns:
-        CompletedProcess[str]: The result of the process.
-    """
-    from backend.base.files import folder_path
-
-    exe = folder_path('backend', 'lib', RAR_EXECUTABLES[get_os_type()])
-    return run([exe, *args], capture_output=True, text=True)
-
-
 # region Helpers
 def check_filter(element: T, element_filter: Collection[T]) -> bool:
     """Check if `element` is in `element_filter`, but only if `element_filter`
@@ -280,19 +267,85 @@ def filtered_iter(
         return
 
 
-def hash_credential(salt: bytes, credential: str) -> str:
+def _derive_credential_hash(
+    credential: str,
+    salt: bytes,
+    rounds: int
+) -> str:
+    return urlsafe_b64encode(
+        pbkdf2_hmac(
+            "sha256", credential.encode(errors='surrogatepass'), salt, rounds
+        )
+    ).decode()
+
+
+def hash_credential(credential: str) -> str:
     """Hash a credential, like a password or username.
 
     Args:
-        salt (bytes): The salt to use with the hash.
         credential (str): The data to hash.
 
     Returns:
-        str: The resulting hash.
+        str: The resulting hash, including the algorithm, amount of rounds and
+            salt that were used.
     """
-    return urlsafe_b64encode(
-        pbkdf2_hmac("sha256", credential.encode(), salt, 100_000)
-    ).decode()
+    salt = token_bytes(16)
+    return "$".join((
+        _HASH_ALGORITHM,
+        str(_HASH_ROUNDS),
+        urlsafe_b64encode(salt).decode(),
+        _derive_credential_hash(credential, salt, _HASH_ROUNDS)
+    ))
+
+
+def verify_credential(
+    credential: str,
+    credential_hash: str,
+    legacy_salt: bytes
+) -> bool:
+    """Check whether a credential is equal to the one that was hashed.
+
+    Args:
+        credential (str): The credential to check.
+        credential_hash (str): The hash to compare to. Can also be a hash made
+            by Kapowarr, which doesn't include the parameters.
+        legacy_salt (bytes): The salt to use for hashes made by Kapowarr.
+
+    Returns:
+        bool: Whether the credential is correct.
+    """
+    if '$' not in credential_hash:
+        expected = credential_hash
+        result = _derive_credential_hash(
+            credential, legacy_salt, _LEGACY_HASH_ROUNDS
+        )
+
+    else:
+        try:
+            algorithm, rounds, salt, expected = credential_hash.split('$')
+            if algorithm != _HASH_ALGORITHM:
+                return False
+            result = _derive_credential_hash(
+                credential, urlsafe_b64decode(salt), int(rounds)
+            )
+        except ValueError:
+            return False
+
+    return compare_digest(result.encode(), expected.encode())
+
+
+def credential_needs_rehash(credential_hash: str) -> bool:
+    """Whether the hash is made with outdated parameters.
+
+    Args:
+        credential_hash (str): The hash to check.
+
+    Returns:
+        bool: Whether the credential should be hashed again.
+    """
+    return not credential_hash.startswith(
+        f"{_HASH_ALGORITHM}${_HASH_ROUNDS}$"
+    )
 
 
 def get_torrent_info(torrent: bytes) -> Dict[bytes, Any]:
@@ -1483,16 +1536,18 @@ def test_proxy_url(url: str, ignored_addresses: CommaList) -> None:
 
     apply_proxy(url, ignored_addresses)
 
-    with Session() as session:
-        try:
+    try:
+        with Session() as session:
             response = session.get(Constants.PROXY_TEST_URL)
             if response.status_code == 407:
                 raise CredentialInvalid()
 
-        except RequestException:
-            raise ClientNotWorking(BrokenClientReason.CONNECTION_ERROR)
+    except RequestException:
+        raise ClientNotWorking(BrokenClientReason.CONNECTION_ERROR)
 
-    apply_proxy(old_proxy_url, old_no_proxy)
+    finally:
+        apply_proxy(old_proxy_url, old_no_proxy)
+
     return
 
 
@@ -1519,7 +1574,7 @@ def _create_context(
     log_folder: str,
     log_file: str,
     db_folder: str,
-    ws_queue: SimpleQueue[Dict[str, Any]]
+    ws_queue: EventPipe
 ):
     """
     Should run inside a new subprocess to setup logging, the database and

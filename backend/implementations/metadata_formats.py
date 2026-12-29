@@ -5,20 +5,25 @@ from json import JSONDecodeError, dumps, load
 from os import replace, stat
 from os.path import basename, dirname, isdir, isfile, join, splitext
 from re import sub
-from shutil import chown, copystat
+from shutil import chown, copyfileobj, copystat
 from tempfile import TemporaryDirectory
 from typing import Dict, List, Union, cast
-from xml.etree import ElementTree
-from zipfile import BadZipFile, ZipFile
+from xml.etree import ElementTree  # nosec B405 # only used to create XML
+from zipfile import ZipFile
 
 from bs4 import BeautifulSoup
+from defusedxml import ElementTree as DefusedElementTree
 
-from backend.base.definitions import (SV_TO_SHORT_TERM,
+from backend.base.archives import (ArchiveError, list_archive,
+                                   read_from_archive)
+from backend.base.definitions import (SV_TO_SHORT_TERM, Constants,
                                       ExtendedIssueFileMetadata, IssueData,
                                       IssueFileMetadata, OSType, VolumeData,
                                       VolumeFileMetadata)
-from backend.base.files import copy, create_folder, extensionless_filepath
-from backend.base.helpers import get_os_type, run_rar
+from backend.base.files import (create_folder, extensionless_filepath,
+                                get_archive_mimetype)
+from backend.base.helpers import get_os_type
+from backend.base.logging import LOGGER
 from backend.implementations.comicvine import clean_description
 from backend.implementations.file_processing import mass_process_files
 from backend.internals.db_models import FilesDB
@@ -50,6 +55,28 @@ _FIELD_MAPPING = {
 }
 
 
+_ARCHIVE_EXTENSIONS = (".cbz", ".zip", ".cbr", ".rar")
+
+
+def _is_writable_archive(filepath: str) -> bool:
+    """Whether metadata can be put inside the file. That's only possible for ZIP
+    files. The contents are checked because the extension is often wrong.
+
+    Args:
+        filepath (str): The path to the file.
+
+    Returns:
+        bool: Whether it's possible.
+    """
+    try:
+        return (
+            splitext(filepath)[1].lower() in _ARCHIVE_EXTENSIONS
+            and get_archive_mimetype(filepath) == "zip"
+        )
+    except OSError:
+        return False
+
+
 # region Get Content
 def get_volume_metadata_contents(
     filepath: str
@@ -74,7 +101,10 @@ def get_volume_metadata_contents(
     except (OSError, UnicodeDecodeError, JSONDecodeError):
         return None
 
-    if not isinstance(contents, dict) and "metadata" in contents:
+    if not (
+        isinstance(contents, dict)
+        and isinstance(contents.get("metadata"), dict)
+    ):
         return None
 
     return cast(VolumeFileMetadata, contents["metadata"])
@@ -100,60 +130,40 @@ def get_issue_metadata_contents(
             return None
 
     if basename(filepath).lower() == "comicinfo.xml":
-        with open(filepath, "r") as f:
-            contents = f.read()
+        with open(filepath, "rb") as f:
+            contents = f.read(Constants.METADATA_MAX_SIZE)
 
-    elif splitext(filepath)[1].lower() in (".cbz", ".zip"):
-        try:
-            with ZipFile(filepath, "r") as zip:
+    else:
+        # Files that we can't write to have a sidecar file,
+        # which is then newer than what's inside the archive.
+        sidecar_filepath = extensionless_filepath(filepath) + ".xml"
+        if not _is_writable_archive(filepath) and isfile(sidecar_filepath):
+            with open(sidecar_filepath, "rb") as f:
+                contents = f.read(Constants.METADATA_MAX_SIZE)
+
+        elif splitext(filepath)[1].lower() in _ARCHIVE_EXTENSIONS:
+            try:
                 matching_files = [
                     file
-                    for file in zip.namelist()
+                    for file in list_archive(filepath)
                     if file.lower() == "comicinfo.xml"
                 ]
                 if not matching_files:
-                    # File doesn't exist in zip
+                    # File doesn't exist in archive
                     return None
-                contents = zip.read(matching_files[0])
+                contents = read_from_archive(filepath, matching_files[0])
 
-        except BadZipFile:
+            except ArchiveError as e:
+                LOGGER.debug("No metadata from %s: %s", filepath, e)
+                return None
+
+        else:
             return None
-
-    elif splitext(filepath)[1].lower() in (".cbr", ".rar"):
-        namelist = run_rar([
-            "lb", # Get list of files
-            filepath
-        ])
-        if namelist.returncode != 0:
-            # Failed to get contents
-            return None
-
-        matching_files = [
-            file
-            for file in namelist.stdout.splitlines()
-            if file.lower() == "comicinfo.xml"
-        ]
-        if not matching_files:
-            # File doesn't exist in rar
-            return None
-
-        contents = run_rar([
-            "p", # Get file contents
-            filepath,
-            matching_files[0]
-        ]).stdout
-
-    else:
-        sidecar_filepath = extensionless_filepath(filepath) + ".xml"
-        if not isfile(sidecar_filepath):
-            return None
-        with open(sidecar_filepath, "r") as f:
-            contents = f.read()
 
     try:
-        xml = ElementTree.XML(contents)
-    except ElementTree.ParseError:
-        # Invalid content
+        xml = DefusedElementTree.XML(contents)
+    except (DefusedElementTree.ParseError, ValueError):
+        # Invalid or malicious content
         return None
 
     def extract_list(key: str) -> Union[List[str], None]:
@@ -379,8 +389,15 @@ def _export_to_zip(xml: str, filepath: str) -> None:
 
                 target_zip.comment = source_zip.comment
                 for item in source_zip.infolist():
-                    if item.filename.lower() != "comicinfo.xml":
-                        target_zip.writestr(item, data=source_zip.read(item))
+                    if item.filename.lower() == "comicinfo.xml":
+                        continue
+                    if item.is_dir():
+                        target_zip.writestr(item, b"")
+                        continue
+                    with source_zip.open(item) as source, target_zip.open(
+                        item, "w", force_zip64=item.file_size > 2 ** 30
+                    ) as target:
+                        copyfileobj(source, target, 2 ** 20)
                 target_zip.writestr("ComicInfo.xml", xml)
 
             copystat(filepath, target_filepath)
@@ -392,65 +409,6 @@ def _export_to_zip(xml: str, filepath: str) -> None:
                     pass
 
             replace(target_filepath, filepath)
-    return
-
-
-def _export_to_rar(xml: str, filepath: str) -> None:
-    """Put the metadata into a ComicInfo.xml file inside the rar. Handles both
-    when the file doesn't contain one yet and when it does.
-
-    Args:
-        xml (str): The ComicInfo xml.
-        filepath (str): The path to the rar file.
-    """
-    with TemporaryDirectory(
-        dir=dirname(filepath), prefix=".inkwell-"
-    ) as temp_dir:
-        target_filepath = join(temp_dir, basename(filepath))
-        copy(filepath, target_filepath)
-
-        namelist = run_rar([
-            "lb", # Get list of files
-            target_filepath
-        ])
-        if namelist.returncode != 0:
-            # Failed to get contents
-            return None
-
-        for file in namelist.stdout.splitlines():
-            if file.lower() == "comicinfo.xml":
-                run_rar([
-                    "d", # Delete file from rar
-                    "-inul",
-                    target_filepath,
-                    file
-                ])
-
-        xml_file = join(temp_dir, "ComicInfo.xml")
-        with open(xml_file, "wt") as f:
-            f.write(xml)
-
-        result = run_rar([
-            "a", # Add file to rar
-            "-ep",
-            "-inul",
-            target_filepath,
-            xml_file
-        ])
-        if result.returncode != 0:
-            # Failed to add file
-            return None
-
-        copystat(filepath, target_filepath)
-        if get_os_type() in (OSType.LINUX, OSType.MACOS):
-            st = stat(filepath)
-            try:
-                chown(target_filepath, st.st_uid, st.st_gid)
-            except OSError:
-                pass
-
-        replace(target_filepath, filepath)
-
     return
 
 
@@ -479,13 +437,11 @@ def export_issue_metadata(
         with open(filepath, "wt") as f:
             f.write(xml)
 
-    elif splitext(filepath)[1].lower() in (".cbz", ".zip"):
+    elif _is_writable_archive(filepath):
         _export_to_zip(xml, filepath)
 
-    elif splitext(filepath)[1].lower() in (".cbr", ".rar"):
-        _export_to_rar(xml, filepath)
-
     else:
+        # Including RAR files, because we can't write to those
         sidecar_filepath = extensionless_filepath(filepath) + ".xml"
         with open(sidecar_filepath, "wt") as f:
             f.write(xml)

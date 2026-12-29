@@ -6,18 +6,21 @@ from datetime import datetime
 from os import remove
 from os.path import basename, dirname, exists, join
 from re import compile
-from sqlite3 import OperationalError
+from sqlite3 import DatabaseError, connect
 from typing import List
 
 from backend.base.custom_exceptions import (DatabaseFileNotFound,
                                             InvalidDatabaseFile)
 from backend.base.definitions import (Constants, DatabaseBackupEntry,
                                       InvalidDatabaseReason, StartType)
-from backend.base.files import copy, folder_path, list_files, rename_file
+from backend.base.files import (copy, delete_file_folder, list_files,
+                                rename_file)
 from backend.base.logging import LOGGER
 from backend.internals.db import DBConnection, get_db
 from backend.internals.db_migration import DatabaseMigrationHandler
 from backend.internals.settings import Settings
+
+SQLITE_HEADER = b"SQLite format 3\x00"
 
 # region Backup
 DB_FILE_REGEX = compile(
@@ -102,10 +105,13 @@ def backup_database() -> None:
     sv = settings.get_settings()
     current_backups = get_backups()
 
-    while len(current_backups) >= sv.db_backup_amount:
+    while current_backups and len(current_backups) >= sv.db_backup_amount:
         removed_backup = current_backups.pop()["filepath"]
         remove(removed_backup)
         LOGGER.info(f"Removed database backup: {removed_backup}")
+
+    if not sv.db_backup_amount:
+        return
 
     filepath = create_database_copy(sv.db_backup_folder)
     LOGGER.info(f"Created database backup: {filepath}")
@@ -114,6 +120,74 @@ def backup_database() -> None:
 
 
 # region Import
+def get_upload_filepath() -> str:
+    """Get the path that a database that is going to be imported should be at.
+
+    Returns:
+        str: The filepath, in the same folder as the current database.
+    """
+    return join(dirname(DBConnection.default_file), "Inkwell_upload.db")
+
+
+def validate_db_file(db_file: str) -> None:
+    """Check that a file is an intact SQLite database of Inkwell or Kapowarr,
+    before it's used.
+
+    Args:
+        db_file (str): The path to the database file.
+
+    Raises:
+        InvalidDatabaseFile: The database file is invalid or unsupported.
+    """
+    invalid = InvalidDatabaseReason.NOT_KAPOWARR_DB
+
+    with open(db_file, 'rb') as f:
+        if f.read(len(SQLITE_HEADER)) != SQLITE_HEADER:
+            raise InvalidDatabaseFile(db_file, invalid)
+
+    connection = connect(db_file)
+    try:
+        # Don't run functions with side effects from the schema of the file
+        connection.execute("PRAGMA trusted_schema = OFF;")
+        connection.execute("PRAGMA cell_size_check = ON;")
+
+        if connection.execute("PRAGMA quick_check(1);").fetchone()[0] != 'ok':
+            raise InvalidDatabaseFile(db_file, invalid)
+
+        # We don't use these, and they'd change what our own queries do
+        if connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type IN ('trigger', 'view');"
+        ).fetchone():
+            raise InvalidDatabaseFile(db_file, invalid)
+
+        version = connection.execute(
+            "SELECT value FROM config WHERE key = 'database_version' LIMIT 1;"
+        ).fetchone()
+        for table in ('volumes', 'issues', 'files', 'root_folders'):
+            if not connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?;",
+                (table,)
+            ).fetchone():
+                raise InvalidDatabaseFile(db_file, invalid)
+
+    except DatabaseError:
+        raise InvalidDatabaseFile(db_file, invalid)
+
+    finally:
+        connection.close()
+
+    if version is None or not isinstance(version[0], int):
+        raise InvalidDatabaseFile(db_file, invalid)
+
+    if version[0] > DatabaseMigrationHandler.latest_db_version():
+        raise InvalidDatabaseFile(
+            db_file,
+            InvalidDatabaseReason.VERSION_NOT_SUPPORTED
+        )
+
+    return
+
+
 def revert_db_import(
     swap: bool,
     other_db_file: str = ''
@@ -175,35 +249,15 @@ def import_db(
 
     LOGGER.info(f"Importing new database; {copy_hosting_settings=}")
 
+    try:
+        validate_db_file(new_db_file)
+    except InvalidDatabaseFile:
+        for suffix in ('', '-wal', '-shm', '-journal'):
+            delete_file_folder(new_db_file + suffix)
+        raise
+
     cursor_current = get_db()
     cursor_new = DBConnection(db_file=new_db_file).cursor()
-
-    try:
-        try:
-            database_version = cursor_new.execute(
-                "SELECT value FROM config WHERE key = 'database_version' LIMIT 1;"
-            ).exists()
-            if not isinstance(database_version, int):
-                raise OperationalError
-        except OperationalError:
-            raise InvalidDatabaseFile(
-                new_db_file,
-                InvalidDatabaseReason.NOT_KAPOWARR_DB
-            )
-
-        if database_version > DatabaseMigrationHandler.latest_db_version():
-            raise InvalidDatabaseFile(
-                new_db_file,
-                InvalidDatabaseReason.VERSION_NOT_SUPPORTED
-            )
-
-    except InvalidDatabaseFile:
-        cursor_new.connection.close()
-        revert_db_import(
-            swap=False,
-            other_db_file=new_db_file
-        )
-        raise
 
     if copy_hosting_settings:
         cursor_current.execute("""
@@ -269,7 +323,7 @@ def import_db_backup(
     backup = get_backup(index)
     dest = copy(
         backup["filepath"],
-        folder_path("db", "Inkwell_upload.db")
+        get_upload_filepath()
     )
 
     import_db(dest, copy_hosting_settings)

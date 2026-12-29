@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 
 from functools import lru_cache
-from os.path import abspath, isdir, samefile
+from os.path import abspath, dirname, isdir, samefile
 from shutil import disk_usage
 from sqlite3 import IntegrityError
 from typing import Dict, List, Union, cast
@@ -11,10 +11,11 @@ from backend.base.custom_exceptions import (FolderNotFound, RootFolderInUse,
                                             RootFolderNotFound)
 from backend.base.definitions import RootFolder, SizeData, StatusType
 from backend.base.files import (are_folders_colliding, create_folder,
+                                folder_is_inside_folder,
                                 uppercase_drive_letter)
 from backend.base.helpers import Singleton, first_of_subarrays, force_suffix
 from backend.base.logging import LOGGER
-from backend.internals.db import get_db
+from backend.internals.db import DBConnection, get_db
 from backend.internals.settings import Settings
 from backend.internals.status import StatusHandlers
 
@@ -175,8 +176,10 @@ class RootFolders(metaclass=Singleton):
         )
 
         # New rootfolder can't be child or parent of other root folders
-        # or the download folder.
-        if are_folders_colliding(
+        # or the download folder. It also can't contain the database.
+        if folder_is_inside_folder(
+            folder, dirname(DBConnection.default_file)
+        ) or are_folders_colliding(
             folder,
             (Settings().sv.download_folder, *self.get_folder_list()),
             _folder_to_skip_check
@@ -239,6 +242,8 @@ class RootFolders(metaclass=Singleton):
         for volume_id in volume_ids:
             Volume(volume_id).change_root_folder(new_id)
 
+        # executescript() doesn't support parameters
+        root_folder_id, new_id = int(root_folder_id), int(new_id)
         get_db().executescript(f"""
             BEGIN TRANSACTION;
             PRAGMA defer_foreign_keys = ON;
@@ -248,7 +253,7 @@ class RootFolders(metaclass=Singleton):
             UPDATE volumes SET root_folder = {root_folder_id} WHERE root_folder = {new_id};
 
             COMMIT;
-        """)
+        """) # nosec B608 # only integers are inserted
         self.__get_folder_mapping.cache_clear()
         return self.get_one(root_folder_id)
 
