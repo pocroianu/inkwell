@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 
 from time import time
-from typing import List, Union
+from typing import Any, Dict, List, Union
 
 from backend.base.custom_exceptions import BlocklistEntryNotFound
 from backend.base.definitions import (BlocklistEntry, BlocklistReason,
@@ -13,6 +13,23 @@ from backend.internals.db import get_db
 
 
 # region Get
+def _build_entry(entry: Dict[str, Any]) -> BlocklistEntry:
+    download_link = entry["download_link"]
+    if entry["download_service"] in (
+        DownloadService.TORRENT.value, DownloadService.USENET.value
+    ):
+        # Contains the API key of the indexer
+        download_link = download_link and redact_url(download_link)
+
+    return BlocklistEntry(**{
+        **entry,
+        "download_link": download_link,
+        "reason": BlocklistReason[
+            BlocklistReasonID(entry["reason"]).name
+        ]
+    })
+
+
 def get_blocklist(offset: int = 0) -> List[BlocklistEntry]:
     """Get the blocklist entries in blocks of 50.
 
@@ -38,17 +55,7 @@ def get_blocklist(offset: int = 0) -> List[BlocklistEntry]:
         (offset * 50,)
     ).fetchalldict()
 
-    result = [
-        BlocklistEntry(**{
-            **entry,
-            "reason": BlocklistReason[
-                BlocklistReasonID(entry["reason"]).name
-            ]
-        })
-        for entry in entries
-    ]
-
-    return result
+    return [_build_entry(entry) for entry in entries]
 
 
 def get_blocklist_entry(id: int) -> BlocklistEntry:
@@ -79,12 +86,7 @@ def get_blocklist_entry(id: int) -> BlocklistEntry:
     if not entry:
         raise BlocklistEntryNotFound(id)
 
-    return BlocklistEntry(**{
-        **entry,
-        "reason": BlocklistReason[
-            BlocklistReasonID(entry["reason"]).name
-        ]
-    })
+    return _build_entry(entry)
 
 
 # region Contains and Add

@@ -11,6 +11,8 @@ from backend.base.custom_exceptions import (ClientNotWorking,
 from backend.base.definitions import (BrokenClientReason, DownloadState,
                                       EnqueuingDownloadFailureReason as EDFR)
 from backend.features.download_queue import DownloadHandler
+from backend.implementations.blocklist import (blocklist_contains,
+                                              get_blocklist)
 from backend.implementations.download_clients.Torrent import TorrentDownload
 from backend.implementations.external_client_manager import ExternalClients
 from backend.implementations.torrent_file import parse_torrent
@@ -134,6 +136,21 @@ class keeping_torrents_seeding(QueueTestCase):
         self.assertEqual(len(self.client.add_requests), 1)
         self.assertIn(self.torrent, self.client.add_requests[0])
         self.assertNotIn(b'name="urls"', self.client.add_requests[0])
+
+    def test_api_key_not_shown(self):
+        download, = self.grab()
+        self.assertNotIn('apikey', str(download))
+        self.assertNotIn('apikey', str(self.handler.get_all()))
+        self.assertIn('apikey', self.rows()[0]['download_link'])
+
+        self.handler.remove(download['id'], blocklist=True)
+        commit()
+        self.wait_until_done()
+        entry, = get_blocklist()
+        self.assertNotIn('apikey', str(entry))
+        self.assertTrue(blocklist_contains(
+            self.indexer.url + '/dl?apikey=example'
+        ))
 
     def test_downloading_first(self):
         self.grab()

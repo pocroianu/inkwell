@@ -45,7 +45,13 @@ function fillList(api_key) {
                 } else
                     link.innerText = obj.download_link;
 
-                setLink(link, obj.download_link);
+                // Link of an indexer would immediately download the release
+                setLink(
+                    link,
+                    ['Torrent', 'Usenet'].includes(obj.download_service)
+                        ? obj.web_link
+                        : obj.download_link
+                );
             };
 
             entry.querySelector('.reason-column').innerText = reasonMap[obj.reason];
