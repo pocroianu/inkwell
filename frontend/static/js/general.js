@@ -332,29 +332,29 @@ const default_values = {
 };
 
 function setupLocalStorage() {
-	if (!localStorage.getItem('kapowarr'))
-		localStorage.setItem('kapowarr', JSON.stringify(default_values));
+	if (!localStorage.getItem('inkwell'))
+		localStorage.setItem('inkwell', JSON.stringify(default_values));
 
 	const missing_keys = [
 		...Object.keys(default_values)
 	].filter(e =>
-		![...Object.keys(JSON.parse(localStorage.getItem('kapowarr')))].includes(e)
+		![...Object.keys(JSON.parse(localStorage.getItem('inkwell')))].includes(e)
 	)
 
 	if (missing_keys.length) {
-		const storage = JSON.parse(localStorage.getItem('kapowarr'));
+		const storage = JSON.parse(localStorage.getItem('inkwell'));
 
 		missing_keys.forEach(missing_key => {
 			storage[missing_key] = default_values[missing_key]
 		})
 
-		localStorage.setItem('kapowarr', JSON.stringify(storage));
+		localStorage.setItem('inkwell', JSON.stringify(storage));
 	};
 	return;
 };
 
 function getLocalStorage(...keys) {
-	const storage = JSON.parse(localStorage.getItem('kapowarr'));
+	const storage = JSON.parse(localStorage.getItem('inkwell'));
 	const result = {};
 	for (const key of keys)
 		result[key] = storage[key];
@@ -363,12 +363,12 @@ function getLocalStorage(...keys) {
 };
 
 function setLocalStorage(keys_values) {
-	const storage = JSON.parse(localStorage.getItem('kapowarr'));
+	const storage = JSON.parse(localStorage.getItem('inkwell'));
 
 	for (const [key, value] of Object.entries(keys_values))
 		storage[key] = value;
 
-	localStorage.setItem('kapowarr', JSON.stringify(storage));
+	localStorage.setItem('inkwell', JSON.stringify(storage));
 	return;
 };
 

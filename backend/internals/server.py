@@ -63,7 +63,7 @@ class ThreadedTaskDispatcher(TTD):
 
     def shutdown(self, cancel_pending: bool = True, timeout: int = 5) -> bool:
         print()
-        LOGGER.info('Shutting down Kapowarr')
+        LOGGER.info('Shutting down Inkwell')
 
         WebSocket().disconnect_all()
 
@@ -124,7 +124,7 @@ class Server(metaclass=Singleton):
             return return_api(**InternalError().api_response)
 
         @app.errorhandler(KapowarrException)
-        def kapowarr_exception(e: KapowarrException):
+        def inkwell_exception(e: KapowarrException):
             if isinstance(e, (ApiKeyInvalid, PasswordInvalid)):
                 ip = request.environ.get(
                     'HTTP_X_FORWARDED_FOR',
@@ -207,7 +207,7 @@ class Server(metaclass=Singleton):
 
         ws = WebSocket()
 
-        LOGGER.info(f'Kapowarr running on http://{host}:{port}{self.url_base}')
+        LOGGER.info(f'Inkwell running on http://{host}:{port}{self.url_base}')
         # Start WebSocket thread (don't lazily start)
         ws.server.manager_initialized = True
         ws.server.manager.initialize()
@@ -245,7 +245,7 @@ class Server(metaclass=Singleton):
         """Same as `self.shutdown()`, but restart instead of shutting down.
 
         Args:
-            start_type (StartType, optional): Why Kapowarr should restart.
+            start_type (StartType, optional): Why Inkwell should restart.
                 Defaults to StartType.RESTART.
         """
         self.__start_type = start_type

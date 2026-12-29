@@ -284,7 +284,7 @@ def _build_comicinfo(
             for i in issue_datas
             if i.description
         )),
-        "Notes": "Exported by Kapowarr. [CVID 4000-%s]" % (
+        "Notes": "Exported by Inkwell. [CVID 4000-%s]" % (
             ',4000-'.join((str(i.comicvine_id) for i in issue_datas))
         )
     }
@@ -371,7 +371,7 @@ def _export_to_zip(xml: str, filepath: str) -> None:
 
     else:
         with TemporaryDirectory(
-            dir=dirname(filepath), prefix='.kapowarr-'
+            dir=dirname(filepath), prefix='.inkwell-'
         ) as temp_dir:
             target_filepath = join(temp_dir, basename(filepath))
             with ZipFile(filepath, "r") as source_zip, \
@@ -404,7 +404,7 @@ def _export_to_rar(xml: str, filepath: str) -> None:
         filepath (str): The path to the rar file.
     """
     with TemporaryDirectory(
-        dir=dirname(filepath), prefix=".kapowarr-"
+        dir=dirname(filepath), prefix=".inkwell-"
     ) as temp_dir:
         target_filepath = join(temp_dir, basename(filepath))
         copy(filepath, target_filepath)

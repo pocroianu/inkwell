@@ -6,9 +6,12 @@ Setting up the database, handling connections, using it and closing it.
 
 from __future__ import annotations
 
+from os import remove, replace
 from os.path import dirname, exists, isdir, join
+from pathlib import Path
+from shutil import copystat
 from sqlite3 import (PARSE_DECLTYPES, Connection, Cursor, ProgrammingError,
-                     Row, register_adapter, register_converter)
+                     Row, connect, register_adapter, register_converter)
 from threading import current_thread
 from typing import Any, Dict, Iterable, Iterator, List, Type, Union
 
@@ -230,7 +233,7 @@ def set_db_location(
 
     Args:
         db_folder (Union[str, None], optional): The folder in which the database
-            will be stored or in which a database is for Kapowarr to use. Give
+            will be stored or in which a database is for Inkwell to use. Give
             `None` for the default location.
 
     Raises:
@@ -250,11 +253,48 @@ def set_db_location(
     LOGGER.debug(f'Setting database location: {db_file_location}')
 
     create_folder(dirname(db_file_location))
+    adopt_legacy_db(db_file_location)
 
     DBConnection.default_file = db_file_location
     SettingsValues.db_backup_folder = dirname(db_file_location)
 
     return
+
+
+def adopt_legacy_db(db_file: str) -> bool:
+    """Copy a Kapowarr database to the location of the Inkwell database, if
+    there is no Inkwell database yet. The original file is never changed, such
+    that it's possible to go back to Kapowarr.
+
+    Args:
+        db_file (str): The filepath of the Inkwell database.
+
+    Returns:
+        bool: Whether a Kapowarr database was adopted.
+    """
+    legacy_file = join(dirname(db_file), Constants.DB_LEGACY_NAME)
+    if exists(db_file) or not exists(legacy_file):
+        return False
+
+    # Online backup API includes content that is still in the WAL file, and
+    # the rename makes that an interrupted copy is never used.
+    temp_file = db_file + '.adopting'
+    if exists(temp_file):
+        remove(temp_file)
+
+    source = connect(f'{Path(legacy_file).absolute().as_uri()}?mode=ro', uri=True)
+    target = connect(temp_file)
+    try:
+        source.backup(target)
+        target.execute("PRAGMA journal_mode = DELETE;")
+    finally:
+        target.close()
+        source.close()
+
+    copystat(legacy_file, temp_file)
+    replace(temp_file, db_file)
+    LOGGER.info(f'Adopted existing Kapowarr database: {legacy_file}')
+    return True
 
 
 def get_db(force_new: bool = False) -> KapowarrCursor:

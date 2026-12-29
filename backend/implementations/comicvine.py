@@ -530,7 +530,7 @@ class ComicVine:
         async def _test_key():
             async with AsyncSession() as session:
                 # Simply make a call to any endpoint to check. This endpoint
-                # isn't used by Kapowarr so by using it now we don't
+                # isn't used by Inkwell so by using it now we don't
                 # unnecessarily get closer to the rate limit of
                 # important endpoints.
                 await self.__call_api(

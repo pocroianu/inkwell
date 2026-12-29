@@ -171,7 +171,7 @@ class ConvertersManager:
                 32bit systems.
 
         Raises:
-            RuntimeError: The file format is not recognised by Kapowarr, so it
+            RuntimeError: The file format is not recognised by Inkwell, so it
                 can't be converted from or to either.
             RuntimeError: A converter from the given source format to the given
                 target format is already registered.
@@ -313,7 +313,7 @@ def zip_to_rar(file: str) -> List[str]:
         return [file]
 
     volume_folder = Volume(volume_id).vd.folder
-    with TemporaryDirectory(dir=volume_folder, prefix=".kapowarr-") as temp_dir:
+    with TemporaryDirectory(dir=volume_folder, prefix=".inkwell-") as temp_dir:
         with ZipFile(file, 'r') as zip:
             zip.extractall(temp_dir)
 
@@ -356,7 +356,7 @@ def zip_to_folder(file: str) -> List[str]:
         return [file]
 
     volume_folder = Volume(volume_id).vd.folder
-    with TemporaryDirectory(dir=volume_folder, prefix=".kapowarr-") as temp_dir:
+    with TemporaryDirectory(dir=volume_folder, prefix=".inkwell-") as temp_dir:
         temp_dir = join(temp_dir, splitext(basename(file))[0])
         create_folder(temp_dir)
 
@@ -432,7 +432,7 @@ def rar_to_zip(file: str) -> List[str]:
         return [file]
 
     volume_folder = Volume(volume_id).vd.folder
-    with TemporaryDirectory(dir=volume_folder, prefix=".kapowarr-") as temp_dir:
+    with TemporaryDirectory(dir=volume_folder, prefix=".inkwell-") as temp_dir:
         result = run_rar([
             'x', # Extract files with full path
             '-inul', # Disable all messages
@@ -480,7 +480,7 @@ def rar_to_folder(file: str) -> List[str]:
         return [file]
 
     volume_folder = Volume(volume_id).vd.folder
-    with TemporaryDirectory(dir=volume_folder, prefix=".kapowarr-") as temp_dir:
+    with TemporaryDirectory(dir=volume_folder, prefix=".inkwell-") as temp_dir:
         temp_dir = join(temp_dir, splitext(basename(file))[0])
         create_folder(temp_dir)
 

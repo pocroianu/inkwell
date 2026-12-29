@@ -47,10 +47,10 @@ function login() {
 };
 
 function registerLogin(api_key) {
-	const data = JSON.parse(localStorage.getItem('kapowarr'));
+	const data = JSON.parse(localStorage.getItem('inkwell'));
 	data.api_key = api_key;
 	data.last_login = Date.now();
-	localStorage.setItem('kapowarr', JSON.stringify(data));
+	localStorage.setItem('inkwell', JSON.stringify(data));
 	redirect();
 };
 
@@ -85,7 +85,7 @@ usingApiKey(false)
 		loadFields();
 })
 
-if (JSON.parse(localStorage.getItem('kapowarr') || {'theme': 'light'})['theme'] === 'dark')
+if (JSON.parse(localStorage.getItem('inkwell') || {'theme': 'light'})['theme'] === 'dark')
 	document.querySelector(':root').classList.add('dark-mode');
 
 document.querySelector('#login-form').action = 'javascript:login();';

@@ -71,14 +71,14 @@ noscript {
 	--darker-color: #808080;
 	--dark-color: #464b51;
 
-	--accent-color: #ebc700;
+	--accent-color: #3d4bb8;
 	--success-color: #54db68;
 	--error-color: #db5461;
 	--warning-color: #ffa500;
 	--info-color: #5d9cec;
 
 	--header-background-color: var(--accent-color);
-	--header-color: var(--dark-color);
+	--header-color: var(--light-color);
 	--tool-bar-color: var(--darker-color);
 
 	--background-color: var(--off-light-color);
@@ -102,7 +102,7 @@ noscript {
 	--light-color: #dde6e9;
 
 	--header-background-color: var(--accent-color);
-	--header-color: var(--darker-color);
+	--header-color: var(--light-color);
 	--tool-bar-color: var(--darker-color);
 
 	--background-color: var(--dark-color);

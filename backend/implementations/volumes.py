@@ -1109,7 +1109,7 @@ class Library:
                 Defaults to None.
 
             special_version (Union[SpecialVersion, None], optional): Give `None`
-                to let Kapowarr determine the special version ('auto').
+                to let Inkwell determine the special version ('auto').
                 Otherwise, give a `SpecialVersion` to override and lock the
                 special version state.
 

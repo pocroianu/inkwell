@@ -47,10 +47,13 @@ class Constants:
     DB_FOLDER = ("db",)
     "Subfolder of application folder to put database in"
 
-    DB_NAME = "Kapowarr.db"
+    DB_NAME = "Inkwell.db"
     "Name of database file itself"
 
-    DB_ORIGINAL_NAME = "Kapowarr_original.db"
+    DB_LEGACY_NAME = "Kapowarr.db"
+    "Name of the database file of Kapowarr, which is adopted on first start"
+
+    DB_ORIGINAL_NAME = "Inkwell_original.db"
     "Name of database file when backed up because a new database is imported"
 
     DB_TIMEOUT = 10.0 # seconds
@@ -65,10 +68,10 @@ class Constants:
     DB_MAX_CONCURRENT_CONNECTIONS = 32
     "Maximum allowed database connections to be open at the same time"
 
-    LOGGER_NAME = "Kapowarr"
+    LOGGER_NAME = "Inkwell"
     "Name of the logger that is used"
 
-    LOGGER_FILENAME = "Kapowarr.log"
+    LOGGER_FILENAME = "Inkwell.log"
     "Filename that the logs are put in"
 
     CREDENTIAL_REPLACEMENT: str = "********"
@@ -83,7 +86,7 @@ class Constants:
     ZIP_MIN_MOD_TIME = 315619200 # epoch
     "The minimum modification time that a file inside a zip should have"
 
-    DEFAULT_USERAGENT = "Kapowarr"
+    DEFAULT_USERAGENT = "Inkwell"
     "The user agent to use when making web requests"
 
     BROWSER_USERAGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"
@@ -303,11 +306,11 @@ class InvalidDatabaseReason(BaseEnum):
     "Database file does not exist"
 
     NOT_KAPOWARR_DB = "not_kapowarr_db"
-    "Uploaded database is not a Kapowarr database file"
+    "Uploaded database is not an Inkwell or Kapowarr database file"
 
     VERSION_NOT_SUPPORTED = "version_not_supported"
     """
-    Uploaded database is higher version than this Kapowarr installation can
+    Uploaded database is higher version than this Inkwell installation can
     support
     """
 
@@ -654,7 +657,7 @@ class DownloadState(BaseEnum):
     CANCELED_STATE = "canceled"
     "Download was removed from queue"
     SHUTDOWN_STATE = "shutting down"
-    "Download was stopped because Kapowarr is shutting down"
+    "Download was stopped because Inkwell is shutting down"
 
 
 RAR_EXECUTABLES = {
@@ -1080,7 +1083,7 @@ class SearchIterationStats:
 
 # region Abstract Classes
 class KapowarrException(Exception, ABC):
-    "An exception specific to Kapowarr"
+    "An exception specific to Inkwell"
 
     @property
     @abstractmethod

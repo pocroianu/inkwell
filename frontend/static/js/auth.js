@@ -1,5 +1,5 @@
 async function usingApiKey(redirect=true) {
-	const key_data = JSON.parse(localStorage.getItem('kapowarr'));
+	const key_data = JSON.parse(localStorage.getItem('inkwell'));
 
 	if (key_data.api_key === null
 	|| (key_data.last_login < (Date.now() / 1000 - 86400))) {
@@ -16,7 +16,7 @@ async function usingApiKey(redirect=true) {
 			.then(json => {
 				key_data.api_key = json.result.api_key;
 				key_data.last_login = Date.now() / 1000;
-				localStorage.setItem('kapowarr', JSON.stringify(key_data));
+				localStorage.setItem('inkwell', JSON.stringify(key_data));
 				return json.result.api_key;
 			})
 			.catch(e => {

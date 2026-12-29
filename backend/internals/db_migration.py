@@ -112,7 +112,7 @@ class DatabaseMigrationHandler:
 
         if current_db_version > newest_version:
             LOGGER.warning(
-                "Database is for newer version of Kapowarr"
+                "Database is for newer version of Inkwell"
             )
             return
 

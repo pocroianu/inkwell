@@ -30,16 +30,16 @@ def ui_manifest():
     return send_file(
         BytesIO(dumps(
             {
-                "name": "Kapowarr",
-                "short_name": "Kapowarr",
-                "description": "Kapowarr is a software to build and manage a comic book library, fitting in the *arr suite of software.",
+                "name": "Inkwell",
+                "short_name": "Inkwell",
+                "description": "Build and manage your comic library.",
                 "display": "standalone",
                 "orientation": "portrait-primary",
                 "start_url": f"{Server.url_base}/",
                 "scope": f"{Server.url_base}/",
                 "id": f"{Server.url_base}/",
-                "background_color": "#464b51",
-                "theme_color": "#ebc700",
+                "background_color": "#1e2340",
+                "theme_color": "#3d4bb8",
                 "icons": [
                     {
                         "src": f"{Server.url_base}/static/img/favicon.svg",

@@ -72,7 +72,7 @@ function createCategoryInput(id) {
 	cat_input.id = id;
 	cat_container.appendChild(cat_input);
 	const cat_desc = document.createElement("p");
-	cat_desc.innerText = "Adding a category specific to Kapowarr avoids conflicts with unrelated non-Kapowarr downloads. Using a category is optional, but strongly recommended";
+	cat_desc.innerText = "Adding a category specific to Inkwell avoids conflicts with unrelated non-Inkwell downloads. Using a category is optional, but strongly recommended";
 	cat_container.appendChild(cat_desc);
 	cat_row.appendChild(cat_container);
 	return cat_row;

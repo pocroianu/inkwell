@@ -277,7 +277,7 @@ def api_logs():
     return send_file(
         BytesIO(sio.getvalue().encode('utf-8')),
         mimetype="application/octet-stream",
-        download_name=f'Kapowarr_log_{datetime.now().strftime("%Y_%m_%d_%H_%M")}.txt'
+        download_name=f'Inkwell_log_{datetime.now().strftime("%Y_%m_%d_%H_%M")}.txt'
     ), 200
 
 
@@ -445,7 +445,7 @@ def api_database():
 
         copy_hosting_settings = request.form["copy_hosting_settings"] == "true"
 
-        save_path = folder_path("db", "Kapowarr_upload.db")
+        save_path = folder_path("db", "Inkwell_upload.db")
         db_file.save(save_path)
 
         import_db(save_path, copy_hosting_settings)
