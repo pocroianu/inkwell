@@ -76,6 +76,12 @@ class Constants:
     DB_TIMEOUT = 10.0 # seconds
     "Seconds to wait on database command before timing out"
 
+    DB_FAILURE_RETRIES = 3
+    "How many times to try something important when the database is locked"
+
+    DB_FAILURE_DELAY = 1.0 # seconds
+    "Seconds to wait in-between those tries"
+
     DB_REVERT_TIME = 60.0 # seconds
     """
     After a new database is imported, how long the user has to access the web-UI

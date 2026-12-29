@@ -9,10 +9,12 @@ from threading import Event, current_thread
 from typing import Any, Dict, List, Union
 from unittest.mock import patch
 
+from requests import ConnectionError as RequestsConnectionError
+
 from backend.base.custom_exceptions import (ClientNotWorking,
                                             EnqueuingDownloadFailure)
-from backend.base.definitions import (BrokenClientReason, DownloadService,
-                                      DownloadState,
+from backend.base.definitions import (BrokenClientReason, Constants,
+                                      DownloadService, DownloadState,
                                       EnqueuingDownloadFailureReason as EDFR)
 from backend.features.download_queue import DownloadHandler
 from backend.implementations.blocklist import (blocklist_contains,
@@ -965,6 +967,110 @@ class direct_downloads(QueueTestCase):
         self.assert_done()
         self.assert_imported()
         self.assert_torrent_file_untouched()
+
+
+    def run_two(self) -> None:
+        "The first one is expected to fail, the second one to be imported"
+        self.assertEqual(
+            self.settings.sv.concurrent_direct_downloads, 1
+        )
+        first, second = self.make_download(), self.make_download()
+        self.queue(first)
+        self.queue(second)
+        self.fail_for(first)
+        self.handler._process_queue()
+        self.wait_for(lambda: not self.handler.queue)
+        return
+
+    def fail_for(self, download: BaseDirectDownload) -> None:
+        self.failing_thread = f'DownloadThread-{download.id}'
+        return
+
+    def should_fail(self) -> bool:
+        return current_thread().name == self.failing_thread
+
+    def test_unreachable_host(self):
+        """It should not stay in the queue, blocking the next one."""
+        self.content = comic(30)
+        real_fetch = DDLDownload._fetch_pure_link
+
+        def fetch(download, *args, **kwargs):
+            if self.should_fail():
+                raise RequestsConnectionError
+            return real_fetch(download, *args, **kwargs)
+
+        self.failing_thread = ''
+        with patch.object(DDLDownload, '_fetch_pure_link', fetch):
+            self.run_two()
+        self.assert_done()
+        self.assertEqual(self.history(), [False, True])
+        self.assert_imported()
+        self.assert_torrent_file_untouched()
+
+    def test_database_locked(self):
+        import backend.features.download_queue as dq
+        import backend.features.post_processing as pp
+        self.content = comic(30)
+        real_get_db = pp.get_db
+
+        # Sometimes and permanently
+        for max_failures, rows, history in (
+            (2, 0, [False, True]), (1000, 1, [True])
+        ):
+            with self.subTest(max_failures=max_failures):
+                failures: List[int] = []
+
+                def get_db_or_fail(*args, **kwargs):
+                    if self.should_fail() and len(failures) < max_failures:
+                        failures.append(1)
+                        raise OperationalError('database is locked')
+                    return real_get_db(*args, **kwargs)
+
+                self.failing_thread = ''
+                with patch.object(pp, 'get_db', get_db_or_fail), \
+                        patch.object(dq, 'get_db', get_db_or_fail), \
+                        patch.object(Constants, 'DB_FAILURE_DELAY', 0.01):
+                    self.run_two()
+                # Tried again after a restart
+                self.assertEqual(len(self.rows()), rows)
+                self.assertEqual(self.history(), history)
+                self.assert_torrent_file_untouched()
+                get_db().execute("DELETE FROM download_history;")
+
+    def test_removing_when_thread_is_dead(self):
+        for state in (
+            DownloadState.DOWNLOADING_STATE, DownloadState.IMPORTING_STATE,
+            DownloadState.FAILED_STATE
+        ):
+            with self.subTest(state=state):
+                download = self.make_download()
+                self.queue(download)
+                download.state = state
+                self.handler.remove(download.id)
+                self.assert_done()
+
+    def test_leftovers_of_crash(self):
+        leftover = join(
+            self.download_folder, '.inkwell-download-' + 'a' * 32
+        )
+        others = [
+            join(self.download_folder, name)
+            for name in ('.inkwell-download-other', 'Example', '.hidden')
+        ]
+        for folder in (leftover, *others):
+            makedirs(folder)
+        linked = join(self.download_folder, '.inkwell-download-' + 'b' * 32)
+        symlink(others[1], linked)
+
+        self.content = comic(30)
+        self.queue(self.make_download())
+        self.handler.queue.clear()
+        self.handler.load_downloads().join(10)
+        self.wait_until_done()
+        self.assert_imported()
+        self.assertFalse(exists(leftover))
+        for path in (*others, linked, self.torrent_file):
+            self.assertTrue(exists(path), path)
 
 
 class magnet_links(QueueTestCase):

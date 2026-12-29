@@ -6,6 +6,7 @@ from os import listdir
 from os.path import basename, exists, isdir, islink, join, realpath
 from re import compile
 from sqlite3 import OperationalError
+from threading import Lock
 from time import sleep
 from typing import (TYPE_CHECKING, Any, Dict, Iterable, List, Set, Tuple,
                     Union, cast)
@@ -68,6 +69,7 @@ class DownloadHandler(metaclass=Singleton):
     def __init__(self) -> None:
         """Setup the download handler"""
         self.settings = Settings()
+        self.__process_lock = Lock()
         create_folder(self.settings.sv.download_folder)
         return
 
@@ -448,6 +450,28 @@ class DownloadHandler(metaclass=Singleton):
         self._process_queue()
         return
 
+    def __delete_leftovers(self) -> None:
+        """Delete the folders of direct downloads that were running when we
+        didn't get the chance to stop properly. Should only be called before any
+        download is started, as those get a new folder."""
+        folder = self.settings.sv.download_folder
+        try:
+            for name in listdir(folder):
+                path = join(folder, name)
+                match = own_folder_regex.fullmatch(name)
+                if (
+                    match is not None
+                    and match.group('import') is None
+                    and isdir(path)
+                    and not islink(path)
+                ):
+                    LOGGER.info('Deleting unfinished download: %s', path)
+                    delete_file_folder(path)
+
+        except OSError:
+            LOGGER.exception("Can't delete unfinished downloads: ")
+        return
+
     def load_downloads(self) -> Thread:
         """Load downloads from the database and add them to the queue
         for re-downloading. This is done in a separate thread.
@@ -455,6 +479,7 @@ class DownloadHandler(metaclass=Singleton):
         Returns:
             Thread: The thread that is loading the downloads.
         """
+        self.__delete_leftovers()
         result = Server().get_db_thread(
             target=self.__load_downloads,
             name="DownloadImportThread"
@@ -472,6 +497,33 @@ class DownloadHandler(metaclass=Singleton):
         """
         LOGGER.info(f'Starting download: {download.id}')
 
+        try:
+            self.__run_and_process_download(download)
+
+        except Exception:
+            # E.g. can't connect to host or database is locked
+            LOGGER.exception("Download %d failed: ", download.id)
+            self.__rollback()
+            if download.state != DownloadState.SHUTDOWN_STATE:
+                self.__fail_download(download)
+
+        if download.state == DownloadState.SHUTDOWN_STATE:
+            return
+
+        # Whatever happened, nothing will look after the download anymore
+        if download in self.queue:
+            self.queue.remove(download)
+        WebSocket().emit(RemovedFromQueueEvent(download))
+
+        self._process_queue()
+        return
+
+    def __run_and_process_download(self, download: Download) -> None:
+        """Run a download and act on the result.
+
+        Args:
+            download (Download): The download.
+        """
         ws = WebSocket()
         status_event = QueueStatusEvent(download)
         try:
@@ -485,7 +537,6 @@ class DownloadHandler(metaclass=Singleton):
         pp = PostProcessor(download)
         if download.state == DownloadState.SHUTDOWN_STATE:
             pp.shutdown()
-            return
 
         elif download.state == DownloadState.CANCELED_STATE:
             pp.canceled()
@@ -502,10 +553,49 @@ class DownloadHandler(metaclass=Singleton):
 
             pp.success()
 
-        self.queue.remove(download)
-        ws.emit(RemovedFromQueueEvent(download))
+        return
 
-        self._process_queue()
+    def __fail_download(self, download: Download) -> None:
+        """Handle a direct download that failed unexpectedly. If the database
+        keeps failing, then the download stays in there and is tried again after
+        a restart.
+
+        Args:
+            download (Download): The download.
+        """
+        if download.state != DownloadState.CANCELED_STATE:
+            download.state = DownloadState.FAILED_STATE
+        WebSocket().emit(QueueStatusEvent(download))
+
+        ctx = PostProcessor(download).ctx
+        for tries_left in reversed(range(Constants.DB_FAILURE_RETRIES)):
+            try:
+                is_in_database = get_db().execute(
+                    "SELECT 1 FROM download_queue WHERE id = ? LIMIT 1;",
+                    (download.id,)
+                ).exists()
+                if is_in_database:
+                    # Otherwise the result is in the history already
+                    ctx.remove_from_queue()
+                    if download.state == DownloadState.FAILED_STATE:
+                        ctx.add_to_history()
+                commit()
+                break
+
+            except OperationalError:
+                LOGGER.exception(
+                    "Database failed while removing download %d: ", download.id
+                )
+                self.__rollback()
+                if tries_left:
+                    sleep(Constants.DB_FAILURE_DELAY)
+
+        try:
+            private_folder = getattr(download, 'private_folder', None)
+            if private_folder is not None and isdir(private_folder):
+                delete_file_folder(private_folder)
+        except OSError:
+            LOGGER.exception("Can't delete files of download: ")
         return
 
     def __remove_external_download(self, download: ExternalDownload) -> None:
@@ -974,23 +1064,28 @@ class DownloadHandler(metaclass=Singleton):
         """
         active_downloads = 0
         max_downloads = self.settings.sv.concurrent_direct_downloads
-        for download in self.queue:
-            if isinstance(download, ExternalDownload):
-                continue
+        with self.__process_lock:
+            for download in list(self.queue):
+                if isinstance(download, ExternalDownload):
+                    continue
 
-            if download.state == DownloadState.DOWNLOADING_STATE:
-                active_downloads += 1
+                if download.state == DownloadState.DOWNLOADING_STATE:
+                    active_downloads += 1
 
-            elif (
-                download.state == DownloadState.QUEUED_STATE
-                and active_downloads < max_downloads
-            ):
-                if download.download_thread is not None:
-                    download.download_thread.start()
-                active_downloads += 1
+                elif (
+                    download.state == DownloadState.QUEUED_STATE
+                    and active_downloads < max_downloads
+                ):
+                    if (
+                        download.download_thread is not None
+                        # Could've been started by another thread just now
+                        and download.download_thread.ident is None
+                    ):
+                        download.download_thread.start()
+                    active_downloads += 1
 
-            if active_downloads >= max_downloads:
-                break
+                if active_downloads >= max_downloads:
+                    break
 
         return
 
@@ -1081,15 +1176,12 @@ class DownloadHandler(metaclass=Singleton):
             and (
                 # Download was queued when we stopped it
                 prev_state == DownloadState.QUEUED_STATE
-                or
-                (
-                    # Download errored out without catching it
-                    prev_state == DownloadState.DOWNLOADING_STATE
-                    and not was_thread_running
-                )
+                # Download errored out without catching it
+                or not was_thread_running
             )
         ):
-            self.queue.remove(download)
+            if download in self.queue:
+                self.queue.remove(download)
             PostProcessor(download).canceled()
             WebSocket().emit(RemovedFromQueueEvent(download))
 
