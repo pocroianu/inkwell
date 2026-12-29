@@ -13,6 +13,8 @@ from threading import Event, Thread
 from typing import (TYPE_CHECKING, Any, Callable, Dict, List, Mapping,
                     Sequence, Tuple, TypedDict, TypeVar, Union)
 
+from typing_extensions import NotRequired
+
 if TYPE_CHECKING:
     from threading import Timer
 
@@ -568,7 +570,12 @@ class EnqueuingDownloadFailureReason(BaseEnum):
     # Any download link, whether webpage or direct link.
     LINK_BROKEN = "link_broken"
     LINK_RATE_LIMITED = "link_rate_limited"
+    LINK_ACCESS_DENIED = "link_access_denied"
     NO_DOWNLOAD_CLIENT_AVAILABLE = "no_download_client_available"
+
+    # Torrent that contains multiple releases
+    PACK_NO_MATCHING_FILES = "pack_no_matching_files"
+    PACK_NOT_INSPECTABLE = "pack_not_inspectable"
 
 
 class DownloadLinkRejectedReason(BaseEnum):
@@ -619,6 +626,12 @@ class IndexerClientField(BaseEnum):
     API_KEY = "api_key"
 
     CATEGORIES = "categories"
+
+    SKIP_VIP = "skip_vip"
+    "Whether automatic searches ignore releases that are marked as VIP-only"
+
+    MIN_SEARCH_INTERVAL = "min_search_interval"
+    "The minimum amount of seconds between two searches on the indexer"
 
 
 class SearchAction(BaseEnum):
@@ -774,6 +787,8 @@ class IndexerClientData(TypedDict):
     api_path: Union[str, None]
     api_key: Union[str, None]
     categories: Union['CommaList', None]
+    skip_vip: Union[bool, None]
+    min_search_interval: Union[int, None]
 
 
 class SearchQuery(TypedDict):
@@ -791,6 +806,15 @@ class SearchResultData(FilenameData):
     indexer_title: str
     seeders: Union[int, None]
     leechers: Union[int, None]
+    identifier: NotRequired[Union[str, None]]
+    """
+    Link to the page of the release. Use to recognise a release if the
+    download link is different every time.
+    """
+    vip: NotRequired[bool]
+    "Release is marked as VIP-only"
+    auto_ignore: NotRequired[bool]
+    "Release should not be chosen by automatic searches"
 
 
 class SearchResultMatchData(TypedDict):
@@ -804,6 +828,8 @@ class MatchedSearchResultData(
     total=False
 ):
     _issue_number: Union[float, Tuple[float, float]]
+    pack_candidate: bool
+    "Is not a match, but is possibly a pack that contains what is wanted"
 
 
 class IssueMetadata(TypedDict):
@@ -1432,6 +1458,9 @@ class QueryBuilder(ABC):
     download_type: DownloadType
     "The protocol the indexers supply downloads for (e.g. torrents)"
 
+    max_queries: Union[int, None] = None
+    "The maximum amount of queries for one search. `None` for no limit."
+
     def __init__(self) -> None:
         self.page = 1
         self.query_variation_index = 0
@@ -1468,6 +1497,23 @@ class QueryBuilder(ABC):
             self.query_variation_index = 0
 
         return
+
+    def pack_query(
+        self,
+        publisher: Union[str, None],
+        year: Union[int, None]
+    ) -> Union[str, None]:
+        """Build a query to find packs that aren't named after the volume.
+
+        Args:
+            publisher (Union[str, None]): The publisher of the volume.
+            year (Union[int, None]): The year that the pack should cover.
+
+        Returns:
+            Union[str, None]: The query, or `None` if packs aren't common for
+                the protocol or there's not enough information.
+        """
+        return None
 
     @abstractmethod
     def _select_queries(self, query_keys: QueryKeys) -> Sequence[str]:
@@ -1624,7 +1670,8 @@ class ExternalDownloadClient(ABC):
         self,
         download_link: str,
         target_folder: str,
-        download_name: Union[str, None]
+        download_name: Union[str, None],
+        torrent: Union[bytes, None] = None
     ) -> str:
         """Add a download to the client.
 
@@ -1633,9 +1680,14 @@ class ExternalDownloadClient(ABC):
             target_folder (str): The folder to download in.
             download_name (Union[str, None]): The name of the downloaded folder
                 or file. Set to `None` to keep original name.
+            torrent (Union[bytes, None], optional): The contents of the torrent
+                file. If given, it's used instead of the link. Only given to
+                torrent clients.
+                Defaults to None.
 
         Raises:
-            ClientNotWorking: Can't connect to client.
+            ClientNotWorking: Can't connect to client, or it refused the
+                download.
             CredentialInvalid: Credentials are invalid.
 
         Returns:

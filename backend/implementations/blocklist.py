@@ -7,6 +7,7 @@ from backend.base.custom_exceptions import BlocklistEntryNotFound
 from backend.base.definitions import (BlocklistEntry, BlocklistReason,
                                       BlocklistReasonID, DownloadService,
                                       GCDownloadService)
+from backend.base.helpers import redact_url
 from backend.base.logging import LOGGER
 from backend.internals.db import get_db
 
@@ -111,6 +112,22 @@ def blocklist_contains(link: str) -> Union[int, None]:
     return result
 
 
+def blocklist_contains_release(web_link: str) -> bool:
+    """Check if a release is in the blocklist based on its web page. For
+    indexers that give a different download link for the release every time.
+
+    Args:
+        web_link (str): The link to the page of the release.
+
+    Returns:
+        bool: Whether the release is on the blocklist.
+    """
+    return get_db().execute(
+        "SELECT 1 FROM blocklist WHERE web_link = ? LIMIT 1;",
+        (web_link,)
+    ).fetchone() is not None
+
+
 def add_to_blocklist(
     web_link: Union[str, None],
     web_title: Union[str, None],
@@ -165,7 +182,7 @@ def add_to_blocklist(
 
     # Add to database
     LOGGER.info(
-        f'Adding {blocked_link} to blocklist with reason "{reason.value}"'
+        f'Adding {redact_url(blocked_link)} to blocklist with reason "{reason.value}"'
     )
 
     reason_id = BlocklistReasonID[reason.name].value

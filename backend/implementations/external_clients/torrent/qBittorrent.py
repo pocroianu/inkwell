@@ -1,20 +1,21 @@
 # -*- coding: utf-8 -*-
 
-from time import time
-from typing import Any, Dict, Union
+from time import sleep, time
+from typing import Any, Collection, Dict, Union
 
+from requests import Response
 from requests.exceptions import RequestException
 
 from backend.base.custom_exceptions import ClientNotWorking, CredentialInvalid
-from backend.base.definitions import (BrokenClientReason, Constants,
-                                      DownloadState, DownloadType,
-                                      ExternalClientField as ECF,
-                                      ExternalDownloadStatus)
+from backend.base.definitions import (BrokenClientReason, DownloadState,
+                                      DownloadType,
+                                      ExternalClientField as ECF)
 from backend.base.helpers import Session
 from backend.base.logging import LOGGER
 from backend.implementations.external_client_manager import (
-    BaseExternalClient, ExternalClients, filename_magnet_link)
-from backend.internals.settings import Settings
+    BaseTorrentClient, ClientTorrent, ExternalClients, filename_magnet_link)
+from backend.implementations.torrent_file import (get_magnet_infohash,
+                                                  parse_torrent)
 
 
 @ExternalClients.register_client(
@@ -25,7 +26,7 @@ from backend.internals.settings import Settings
         ECF.CATEGORY
     )
 )
-class qBittorrent(BaseExternalClient):
+class qBittorrent(BaseTorrentClient):
     state_mapping = {
         'queuedDL': DownloadState.QUEUED_STATE,
 
@@ -39,16 +40,24 @@ class qBittorrent(BaseExternalClient):
         'downloading': DownloadState.DOWNLOADING_STATE,
         'forcedDL': DownloadState.DOWNLOADING_STATE,
         'stalledDL': DownloadState.DOWNLOADING_STATE,
+        'allocating': DownloadState.DOWNLOADING_STATE,
+        'moving': DownloadState.DOWNLOADING_STATE,
+        'checkingUP': DownloadState.DOWNLOADING_STATE,
 
         'queuedUP': DownloadState.SEEDING_STATE,
         'uploading': DownloadState.SEEDING_STATE,
         'forcedUP': DownloadState.SEEDING_STATE,
-        'checkingUP': DownloadState.SEEDING_STATE,
         'stalledUP': DownloadState.SEEDING_STATE,
 
+        # Finished seeding. Named 'stoppedUP' since v5.
         'pausedUP': DownloadState.IMPORTING_STATE,
-        'error': DownloadState.FAILED_STATE
+        'stoppedUP': DownloadState.IMPORTING_STATE,
+
+        'error': DownloadState.FAILED_STATE,
+        'missingFiles': DownloadState.FAILED_STATE
     }
+
+    stalled_states = ('metaDL', 'forcedMetaDL', 'stalledDL', 'checkingDL')
 
     def __init__(self, client_id: int) -> None:
         super().__init__(client_id)
@@ -56,11 +65,6 @@ class qBittorrent(BaseExternalClient):
         self._ssn: Union[Session, None] = None
         self._login_timeout: Union[int, None] = None
         self.last_api_call: float = 0.0
-        self.last_update: float = 0.0
-
-        self.statuses: Dict[str, Union[ExternalDownloadStatus, None]] = {}
-        self.fail_timestamps: Dict[str, Union[float, None]] = {}
-        self.settings = Settings()
         return
 
     @staticmethod
@@ -156,9 +160,19 @@ class qBittorrent(BaseExternalClient):
             self._ssn = self._login(
                 self._base_url, self._username, self._password
             )
-            self._login_timeout = self._ssn.get(
-                f'{self.base_url}/api/v2/app/preferences'
-            ).json()["web_ui_session_timeout"]
+            try:
+                self._login_timeout = int(self._ssn.get(
+                    f'{self.base_url}/api/v2/app/preferences'
+                ).json()["web_ui_session_timeout"])
+
+            except RequestException:
+                LOGGER.exception("Can't connect to qBittorrent instance: ")
+                raise ClientNotWorking(BrokenClientReason.CONNECTION_ERROR)
+
+            except (KeyError, TypeError, ValueError):
+                raise ClientNotWorking(
+                    BrokenClientReason.FAILED_PROCESSING_RESPONSE
+                )
             self.last_api_call = time()
 
         elif self.last_api_call + self._login_timeout < time():
@@ -169,131 +183,193 @@ class qBittorrent(BaseExternalClient):
 
         return self._ssn
 
-    def _update_statuses(self) -> None:
-        if not self.statuses:
-            self.last_update = time()
-            return
+    def __api_request(
+        self,
+        method: str,
+        endpoint: str,
+        **kwargs: Any
+    ) -> Response:
+        """Make an API request. Logs in again if the session is not valid
+        anymore, e.g. because the client restarted.
 
-        ssn = self._get_session()
+        Args:
+            method (str): The HTTP method.
+            endpoint (str): The endpoint, relative to the base of the API.
+            **kwargs (Any): Passed to the request.
+
+        Raises:
+            ClientNotWorking: Can't connect to client.
+            CredentialInvalid: Credentials are invalid.
+
+        Returns:
+            Response: The response, which could have any status code.
+        """
+        for is_last_try in (False, True):
+            ssn = self._get_session()
+            try:
+                response = ssn.request(
+                    method,
+                    f'{self.base_url}/api/v2/{endpoint}',
+                    **kwargs
+                )
+
+            except RequestException:
+                LOGGER.exception("Can't connect to qBittorrent instance: ")
+                raise ClientNotWorking(BrokenClientReason.CONNECTION_ERROR)
+
+            if response.status_code != 403:
+                break
+
+            self._ssn = None
+            if is_last_try:
+                raise CredentialInvalid
+
+        self.last_api_call = time()
+        return response
+
+    def _list_torrents(
+        self,
+        torrent_ids: Union[Collection[str], None]
+    ) -> Dict[str, ClientTorrent]:
+        params = {}
+        if torrent_ids is not None:
+            params['hashes'] = '|'.join(torrent_ids)
+
+        response = self.__api_request('GET', 'torrents/info', params=params)
+        try:
+            if not response.ok:
+                raise ValueError
+
+            result: Dict[str, ClientTorrent] = {}
+            for torrent in response.json():
+                storage = torrent.get('content_path') or None
+                if storage and storage.rstrip('/\\') == (
+                    torrent.get('save_path') or ''
+                ).rstrip('/\\'):
+                    # Multiple files without a folder. The path is the folder
+                    # that all other downloads are in too.
+                    storage = None
+
+                result[torrent['hash']] = {
+                    'state': self.state_mapping.get(torrent['state']),
+                    'client_state': torrent['state'],
+                    'is_stalled': torrent['state'] in self.stalled_states,
+                    'size': torrent['total_size'],
+                    'progress': round(torrent['progress'] * 100, 2),
+                    'speed': torrent['dlspeed'],
+                    'storage': storage
+                }
+            return result
+
+        except (AttributeError, KeyError, TypeError, ValueError):
+            LOGGER.error("qBittorrent instance returned unexpected response")
+            raise ClientNotWorking(
+                BrokenClientReason.FAILED_PROCESSING_RESPONSE
+            )
+
+    @staticmethod
+    def __is_added(response: Response) -> bool:
+        """Check whether the client accepted a torrent.
+
+        Args:
+            response (Response): The response to adding a torrent.
+
+        Returns:
+            bool: Whether the torrent was accepted.
+        """
+        if not response.ok:
+            return False
 
         try:
-            torrents: Dict[str, Dict[str, Any]] = {
-                torrent["hash"]: torrent
-                for torrent in ssn.get(
-                    f'{self.base_url}/api/v2/torrents/info',
-                    params={'hashes': '|'.join(self.statuses)}
-                ).json()
-            }
-            self.last_api_call = time()
+            result = response.json()
+        except ValueError:
+            # Older versions return 'Ok.' or 'Fails.'
+            return not response.text.strip().lower().startswith('fail')
 
-        except RequestException:
-            LOGGER.exception("Can't connect to qBittorrent instance: ")
-            raise ClientNotWorking(BrokenClientReason.CONNECTION_ERROR)
-
-        for t_hash in self.statuses:
-            if t_hash not in torrents:
-                self.statuses[t_hash] = None
-                continue
-
-            torrent = torrents[t_hash]
-
-            state = self.state_mapping.get(
-                torrent['state'],
-                DownloadState.IMPORTING_STATE
-            )
-            if torrent['state'] in (
-                'metaDL', 'forcedMetaDL', 'stalledDL', 'checkingDL'
-            ):
-                # Torrent is failing
-                if self.fail_timestamps[t_hash] is None:
-                    self.fail_timestamps[t_hash] = time()
-                    state = DownloadState.DOWNLOADING_STATE
-
-                else:
-                    timeout = self.settings.sv.failing_download_timeout
-                    if timeout and (
-                        time() - (self.fail_timestamps[t_hash] or 0)
-                        > timeout
-                    ):
-                        state = DownloadState.FAILED_STATE
-            else:
-                self.fail_timestamps[t_hash] = None
-
-            self.statuses[t_hash] = {
-                'size': torrent['total_size'],
-                'progress': round(torrent['progress'] * 100, 2),
-                'speed': torrent['dlspeed'],
-                'state': state,
-                'storage': torrent.get('content_path') or None
-            }
-
-        self.last_update = time()
-        return
+        if not isinstance(result, dict) or 'failure_count' not in result:
+            return True
+        return bool(
+            result.get('success_count')
+            or result.get('pending_count')
+        )
 
     def add_download(
         self,
         download_link: str,
         target_folder: str,
-        download_name: Union[str, None]
+        download_name: Union[str, None],
+        torrent: Union[bytes, None] = None
     ) -> str:
-        ssn = self._get_session()
-
-        if download_name is not None:
-            download_link = filename_magnet_link.sub(
-                download_name, download_link
-            )
-
-        files = {
-            'urls': (None, download_link),
-            'savepath': (None, target_folder),
-            'category': (None, self._category)
+        # (None, value) makes it a form field instead of a file
+        files: Dict[str, Any] = {
+            'savepath': (None, target_folder)
         }
+        if self._category:
+            files['category'] = (None, self._category)
 
-        try:
-            ssn.post(
-                f'{self.base_url}/api/v2/torrents/add',
-                files=files
+        if torrent is not None:
+            torrent_ids = parse_torrent(torrent).client_ids
+            files['torrents'] = (
+                f'{torrent_ids[0]}.torrent',
+                torrent,
+                'application/x-bittorrent'
             )
-            self.last_api_call = time()
+            # Ensures that torrent with multiple files has its own folder
+            files['contentLayout'] = (None, 'Original')
 
-        except RequestException:
-            LOGGER.exception("Can't connect to qBittorrent instance: ")
-            raise ClientNotWorking(BrokenClientReason.CONNECTION_ERROR)
+        else:
+            infohash = get_magnet_infohash(download_link)
+            if infohash is None:
+                LOGGER.error("Magnet link doesn't have a valid infohash")
+                raise ClientNotWorking(
+                    BrokenClientReason.FAILED_PROCESSING_RESPONSE
+                )
+            torrent_ids = [infohash]
 
-        t_hash = download_link.split('urn:btih:')[1].split('&')[0].lower()
-        self.statuses[t_hash] = None
-        self.fail_timestamps[t_hash] = None
-        self._update_statuses()
-        return t_hash
+            if download_name is not None:
+                download_link = filename_magnet_link.sub(
+                    lambda _: download_name, download_link
+                )
+            files['urls'] = (None, download_link)
 
-    def get_download(
-        self,
-        download_id: str
-    ) -> Union[ExternalDownloadStatus, None]:
-        if self.last_update + Constants.EXTERNAL_CLIENT_UPDATE_INTERVAL < time():
-            self._update_statuses()
+        response = self.__api_request('POST', 'torrents/add', files=files)
 
-        return self.statuses[download_id]
+        if not self.__is_added(response):
+            # Also fails when it was added already
+            existing_id = self.find_torrent(torrent_ids)
+            if existing_id is not None:
+                return existing_id
+
+            LOGGER.error(
+                "qBittorrent instance refused torrent with code %d",
+                response.status_code
+            )
+            raise ClientNotWorking(
+                BrokenClientReason.FAILED_PROCESSING_RESPONSE
+            )
+
+        torrent_id = torrent_ids[0]
+        if len(torrent_ids) > 1:
+            # Hybrid torrent, so depends on the client what is used as the ID
+            for _ in range(5):
+                existing_id = self.find_torrent(torrent_ids)
+                if existing_id is not None:
+                    torrent_id = existing_id
+                    break
+                sleep(1.0)
+
+        self._track(torrent_id, just_added=True)
+        return torrent_id
 
     def delete_download(self, download_id: str, delete_files: bool) -> None:
-        ssn = self._get_session()
-
-        try:
-            ssn.post(
-                f'{self.base_url}/api/v2/torrents/delete',
-                data={
-                    'hashes': download_id,
-                    'deleteFiles': delete_files
-                }
-            )
-            self.last_api_call = time()
-
-        except RequestException:
-            LOGGER.exception("Can't connect to qBittorrent instance: ")
-            raise ClientNotWorking(BrokenClientReason.CONNECTION_ERROR)
-
-        del self.statuses[download_id]
-        del self.fail_timestamps[download_id]
+        self.__api_request(
+            'POST', 'torrents/delete',
+            data={
+                'hashes': download_id,
+                'deleteFiles': delete_files
+            }
+        )
+        self.forget_download(download_id)
         return
 
     def on_shutdown(self) -> None:

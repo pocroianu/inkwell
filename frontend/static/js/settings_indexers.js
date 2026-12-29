@@ -161,6 +161,49 @@ function createCategoriesInput(inputId) {
 	return row;
 }
 
+function createSkipVipInput(inputId) {
+	const row = document.createElement('tr');
+	const header = document.createElement('th');
+	const label = document.createElement('label');
+	label.innerText = 'Skip VIP Releases';
+	label.setAttribute('for', inputId);
+	header.appendChild(label);
+	row.appendChild(header)
+	const container = document.createElement('td');
+	const input = document.createElement('input');
+	input.type = 'checkbox'
+	input.id = inputId;
+	container.appendChild(input);
+	const description = document.createElement('p');
+	description.innerText = "Don't automatically download releases marked with [VIP]. Enable this if your account on the tracker isn't VIP. They're still shown in a manual search."
+	container.appendChild(description)
+	row.appendChild(container);
+	return row;
+}
+
+function createSearchIntervalInput(inputId) {
+	const row = document.createElement('tr');
+	const header = document.createElement('th');
+	const label = document.createElement('label');
+	label.innerText = 'Minimum Search Interval';
+	label.setAttribute('for', inputId);
+	header.appendChild(label);
+	row.appendChild(header)
+	const container = document.createElement('td');
+	const input = document.createElement('input');
+	input.type = 'number'
+	input.min = 0
+	input.max = 3600
+	input.value = 0
+	input.id = inputId;
+	container.appendChild(input);
+	const description = document.createElement('p');
+	description.innerText = "The minimum amount of seconds between two searches on this indexer. Set to 5 or higher for private trackers."
+	container.appendChild(description)
+	row.appendChild(container);
+	return row;
+}
+
 function loadEditIndexer(apiKey, indexerId) {
 	const form = document.querySelector('#edit-indexer-form tbody');
 	form.dataset.id = indexerId;
@@ -221,6 +264,18 @@ function loadEditIndexer(apiKey, indexerId) {
 			form.appendChild(categoriesInput)
 		}
 
+		if (clientOptions.includes("skip_vip")) {
+			const skipVipInput = createSkipVipInput("edit-skip-vip-input")
+			skipVipInput.querySelector("input").checked = clientData.result.skip_vip ?? false
+			form.appendChild(skipVipInput)
+		}
+
+		if (clientOptions.includes("min_search_interval")) {
+			const intervalInput = createSearchIntervalInput("edit-search-interval-input")
+			intervalInput.querySelector("input").value = clientData.result.min_search_interval ?? 0
+			form.appendChild(intervalInput)
+		}
+
 		showWindow('edit-indexer-window');
 	});
 };
@@ -252,7 +307,9 @@ function saveEditIndexer() {
 				gc_avoid_large_downloads: form.querySelector('#edit-gc-avoid-input')?.checked ?? null,
 				api_path: form.querySelector("#edit-api-path-input")?.value,
 				api_key: form.querySelector("#edit-api-key-input")?.value,
-				categories: cat
+				categories: cat,
+				skip_vip: form.querySelector("#edit-skip-vip-input")?.checked ?? null,
+				min_search_interval: parseInt(form.querySelector("#edit-search-interval-input")?.value || 0)
 			};
 			sendAPI('PUT', `/indexers/${indexerId}`, apiKey, {}, data)
 			.then(() => {
@@ -289,7 +346,9 @@ async function testEditIndexer(apiKey) {
 		gc_avoid_large_downloads: form.querySelector('#edit-gc-avoid-input')?.checked ?? null,
 		api_path: form.querySelector("#edit-api-path-input")?.value,
 		api_key: form.querySelector("#edit-api-key-input")?.value,
-		categories: cat
+		categories: cat,
+		skip_vip: form.querySelector("#edit-skip-vip-input")?.checked ?? null,
+		min_search_interval: parseInt(form.querySelector("#edit-search-interval-input")?.value || 0)
 	};
 
 	return await sendAPI('POST', '/indexers/test', apiKey, {}, data)
@@ -369,6 +428,12 @@ function loadAddIndexer(apiKey, downloadType, clientType) {
 		if (clientOptions.required_tokens.includes("categories"))
 			form.appendChild(createCategoriesInput("add-cat-input"))
 
+		if (clientOptions.required_tokens.includes("skip_vip"))
+			form.appendChild(createSkipVipInput("add-skip-vip-input"))
+
+		if (clientOptions.required_tokens.includes("min_search_interval"))
+			form.appendChild(createSearchIntervalInput("add-search-interval-input"))
+
 		showWindow('add-indexer-window');
 	});
 };
@@ -404,7 +469,9 @@ function saveAddIndexer() {
 				gc_avoid_large_downloads: form.querySelector('#add-gc-avoid-input')?.checked ?? null,
 				api_path: form.querySelector("#add-api-path-input")?.value,
 				api_key: form.querySelector("#add-api-key-input")?.value,
-				categories: cat
+				categories: cat,
+				skip_vip: form.querySelector("#add-skip-vip-input")?.checked ?? null,
+				min_search_interval: parseInt(form.querySelector("#add-search-interval-input")?.value || 0)
 			};
 			sendAPI('POST', '/indexers', apiKey, {}, data)
 			.then(() => {
@@ -450,7 +517,9 @@ async function testAddIndexer(apiKey) {
 		gc_avoid_large_downloads: form.querySelector('#add-gc-avoid-input')?.checked ?? null,
 		api_path: form.querySelector("#add-api-path-input")?.value,
 		api_key: form.querySelector("#add-api-key-input")?.value,
-		categories: cat
+		categories: cat,
+		skip_vip: form.querySelector("#add-skip-vip-input")?.checked ?? null,
+		min_search_interval: parseInt(form.querySelector("#add-search-interval-input")?.value || 0)
 	};
 
 	return await sendAPI('POST', '/indexers/test', apiKey, {}, data)

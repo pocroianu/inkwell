@@ -31,7 +31,7 @@
 						<th><label for="empty-download-folder">Empty <br>Download Folder</label></th>
 						<td>
 							<button type="button" id="empty-download-folder">Reset</button>
-							<p>Removes any "ghost" files in the download folder (handy if the application crashed while downloading, leading to half-downloaded files in the folder).</p>
+							<p>Removes any "ghost" files in the download folder (handy if the application crashed while downloading, leading to half-downloaded files in the folder). Files of torrents that are in a torrent client are kept.</p>
 						</td>
 					</tr>
 				</tbody>
@@ -51,6 +51,13 @@
 						<td>
 							<input type="number" id="download-timeout-input" min="0">
 							<p>Time in minutes that the download is stalled before it's considered to be failing and is removed from the queue. Set empty to disable.</p>
+						</td>
+					</tr>
+					<tr>
+						<th><label for="keep-seeding-input">Keep Torrents Seeding</label></th>
+						<td>
+							<input type="checkbox" id="keep-seeding-input">
+							<p>Never delete a torrent or its files from the torrent client, not even when the download is cancelled or fails. Files are copied to the library and the torrent is left alone from then on. Strongly recommended for private trackers. The seeding handling below is ignored for torrents when this is enabled.</p>
 						</td>
 					</tr>
 					<tr>

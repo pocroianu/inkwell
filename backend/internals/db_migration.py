@@ -1348,3 +1348,43 @@ def _migrate_add_download_client_category() -> None:
     )
 
     return
+
+
+@DatabaseMigrationHandler.register_handler(54)
+def _migrate_add_torrent_file_support() -> None:
+    cursor = get_db()
+
+    for table, columns in (
+        ("download_queue", (
+            ("issue_id", "INTEGER"),
+            ("external_id", "VARCHAR(255)"),
+            ("torrent_name", "TEXT"),
+            ("torrent_file", "BLOB"),
+            ("was_in_client", "BOOL"),
+            ("files_copied", "BOOL")
+        )),
+        ("indexer_clients", (
+            ("skip_vip", "BOOL"),
+            ("min_search_interval", "INTEGER")
+        ))
+    ):
+        existing_columns = {
+            column["name"]
+            for column in cursor.execute(
+                f"PRAGMA table_info({table});"
+            ).fetchall()
+        }
+        for column, column_type in columns:
+            if column in existing_columns:
+                continue
+            cursor.execute(
+                f"ALTER TABLE {table} ADD COLUMN {column} {column_type};"
+            )
+
+    cursor.execute("""
+        UPDATE indexer_clients
+        SET skip_vip = 0, min_search_interval = 0
+        WHERE client_type = 'Torznab';
+    """)
+
+    return

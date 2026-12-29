@@ -273,6 +273,15 @@ td.peers-column > div {
 	}
 }
 
+.result-flag {
+	margin-left: .5rem;
+	padding: .125rem .25rem;
+	border-radius: 4px;
+	color: var(--nav-color);
+	background-color: var(--info-color);
+	white-space: nowrap;
+}
+
 .search-action-column {
 	width: 9rem;
 	display: flex;

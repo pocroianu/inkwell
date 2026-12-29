@@ -49,6 +49,7 @@ async def _get_all_new_releases() -> List[SearchResultData]:
         download
         for result in results
         for download in result
+        if not download.get("auto_ignore", False)
     ]
 
 
@@ -105,7 +106,13 @@ def discover_downloads() -> Dict[int, List[SearchResultData]]:
             matched_releases, volume.get_open_issues(), issue_data
         )
 
-    LOGGER.debug('Matching releases from RSS Sync: %s', full_matches)
+    LOGGER.debug(
+        'Matching releases from RSS Sync: %s',
+        {
+            v_id: [r["display_title"] for r in releases]
+            for v_id, releases in full_matches.items()
+        }
+    )
 
     Settings().update({"last_rss_sync": round(time())})
     return full_matches

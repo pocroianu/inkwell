@@ -1,29 +1,31 @@
 # -*- coding: utf-8 -*-
 
+from base64 import b64encode
 from random import randint
-from time import time
-from typing import Any, Dict, Union
+from typing import Any, Collection, Dict, Union
 
 from requests import Response
 from requests.exceptions import RequestException
 
 from backend.base.custom_exceptions import ClientNotWorking, CredentialInvalid
-from backend.base.definitions import (BrokenClientReason, Constants,
-                                      DownloadState, DownloadType,
-                                      ExternalClientField as ECF,
-                                      ExternalDownloadStatus)
+from backend.base.definitions import (BrokenClientReason, DownloadState,
+                                      DownloadType,
+                                      ExternalClientField as ECF)
 from backend.base.helpers import Session
 from backend.base.logging import LOGGER
 from backend.implementations.external_client_manager import (
-    BaseExternalClient, ExternalClients, filename_magnet_link)
-from backend.internals.settings import Settings
+    BaseTorrentClient, ClientTorrent, ExternalClients, filename_magnet_link,
+    join_client_path)
+
+LOCAL_ERROR = 3
+"The error code of a torrent when there's a problem with its files"
 
 
 @ExternalClients.register_client(
     DownloadType.TORRENT, 'Transmission',
     (ECF.TITLE, ECF.ENABLED, ECF.BASE_URL, ECF.USERNAME, ECF.PASSWORD)
 )
-class Transmission(BaseExternalClient):
+class Transmission(BaseTorrentClient):
     state_mapping = {
         0: DownloadState.PAUSED_STATE,        # Stopped
         1: DownloadState.DOWNLOADING_STATE,   # CheckWait
@@ -38,11 +40,6 @@ class Transmission(BaseExternalClient):
         super().__init__(client_id)
 
         self._ssn: Union[Session, None] = None
-        self.last_update: float = 0.0
-
-        self.statuses: Dict[str, Union[ExternalDownloadStatus, None]] = {}
-        self.fail_timestamps: Dict[str, Union[float, None]] = {}
-        self.settings = Settings()
         return
 
     @classmethod
@@ -166,150 +163,145 @@ class Transmission(BaseExternalClient):
             )
         return self._ssn
 
-    def _update_statuses(self) -> None:
-        if not self.statuses:
-            self.last_update = time()
-            return
+    def __get_result(self, method: str, params: Dict[str, Any]) -> Any:
+        """Make an API request and get the result from the response.
 
-        ssn = self._get_session()
+        Args:
+            method (str): The RPC method to execute.
+            params (Dict[str, Any]): Any arguments to the method.
 
-        fields = [
-            "hash_string", "total_size", "percent_done", "rate_download",
-            "status", "error", "download_dir"
-        ]
+        Raises:
+            ClientNotWorking: Can't connect to client or client returned
+                an error.
+            CredentialInvalid: Credentials are invalid.
 
-        torrents: Dict[str, Dict[str, Any]] = {
-            torrent["hash_string"]: torrent
-            for torrent in self.__api_request(
-                ssn, self._base_url,
-                method="torrent_get",
-                params={
-                    "ids": list(self.statuses),
-                    "fields": fields
-                }
-            ).json()["result"].get("torrents", [])
-        }
+        Returns:
+            Any: The result.
+        """
+        response = self.__api_request(
+            self._get_session(), self._base_url,
+            method, params
+        )
+        if response.status_code in (401, 403):
+            raise CredentialInvalid
 
-        for t_hash in self.statuses:
-            if t_hash not in torrents:
-                self.statuses[t_hash] = None
+        try:
+            result = response.json()["result"]
+            if not isinstance(result, dict):
+                raise ValueError
+            return result
 
-            torrent = torrents[t_hash]
-
-            status = torrent.get("status", 0)
-            dlspeed = torrent.get("rate_download", 0)
-
-            if torrent.get("error", 0):
-                state = DownloadState.FAILED_STATE
-            else:
-                state = self.state_mapping.get(
-                    torrent.get("status", 0),
-                    DownloadState.IMPORTING_STATE
-                )
-
-            potential_stall = (
-                status in (1, 2, 3)  # CheckWait, Checking, DownloadWait
-                or (status == 4 and dlspeed == 0)  # Downloading but zero rate
+        except (KeyError, TypeError, ValueError):
+            LOGGER.error(
+                "Transmission instance returned an error for method %s",
+                method
+            )
+            raise ClientNotWorking(
+                BrokenClientReason.FAILED_PROCESSING_RESPONSE
             )
 
-            if potential_stall and state not in (
-                DownloadState.FAILED_STATE,
-                DownloadState.SEEDING_STATE
-            ):
-                # Torrent is failing
-                if self.fail_timestamps[t_hash] is None:
-                    self.fail_timestamps[t_hash] = time()
-                    state = DownloadState.DOWNLOADING_STATE
+    def _list_torrents(
+        self,
+        torrent_ids: Union[Collection[str], None]
+    ) -> Dict[str, ClientTorrent]:
+        params: Dict[str, Any] = {
+            "fields": [
+                "hash_string", "name", "total_size", "percent_done",
+                "rate_download", "status", "error", "download_dir"
+            ]
+        }
+        if torrent_ids is not None:
+            params["ids"] = list(torrent_ids)
 
-                else:
-                    timeout = self.settings.sv.failing_download_timeout
-                    if timeout and (
-                        time() - (self.fail_timestamps[t_hash] or 0)
-                        > timeout
-                    ):
-                        state = DownloadState.FAILED_STATE
-            else:
-                self.fail_timestamps[t_hash] = None
+        result: Dict[str, ClientTorrent] = {}
+        for torrent in self.__get_result(
+            "torrent_get", params
+        ).get("torrents", []):
+            status = torrent.get("status", -1)
+            speed = torrent.get("rate_download", 0)
+            progress = torrent.get("percent_done", 0.0)
 
-            self.statuses[t_hash] = {
-                'size': int(torrent.get('total_size', 0)),
-                'progress': round(torrent["percent_done"] * 100.0, 2),
-                'speed': dlspeed,
+            state = self.state_mapping.get(status)
+            if torrent.get("error", 0) == LOCAL_ERROR:
+                # The other errors are about the trackers
+                state = DownloadState.FAILED_STATE
+            elif status == 0 and progress >= 1.0:
+                # Stopped after finishing
+                state = DownloadState.SEEDING_STATE
+
+            storage = None
+            if torrent.get("download_dir") and torrent.get("name"):
+                storage = join_client_path(
+                    torrent["download_dir"], torrent["name"]
+                )
+
+            result[torrent["hash_string"]] = {
                 'state': state,
-                'storage': torrent.get('download_dir') or None
+                'client_state': str(status),
+                'is_stalled': (
+                    # CheckWait, Checking, DownloadWait
+                    status in (1, 2, 3)
+                    # Downloading but zero rate
+                    or (status == 4 and speed == 0)
+                ),
+                'size': int(torrent.get("total_size", 0)),
+                'progress': round(progress * 100.0, 2),
+                'speed': speed,
+                'storage': storage
             }
 
-        self.last_update = time()
-        return
+        return result
 
     def add_download(
         self,
         download_link: str,
         target_folder: str,
-        download_name: Union[str, None]
+        download_name: Union[str, None],
+        torrent: Union[bytes, None] = None
     ) -> str:
-        ssn = self._get_session()
+        params: Dict[str, Any] = {
+            "paused": False,
+            "download_dir": target_folder
+        }
+        if torrent is not None:
+            params["metainfo"] = b64encode(torrent).decode("ascii")
 
-        if download_name is not None:
-            download_link = filename_magnet_link.sub(
-                download_name, download_link
+        else:
+            if download_name is not None:
+                download_link = filename_magnet_link.sub(
+                    lambda _: download_name, download_link
+                )
+            params["filename"] = download_link
+
+        result = self.__get_result("torrent_add", params)
+        added = result.get("torrent_added") or result.get("torrent_duplicate")
+        if not added or not added.get("hash_string"):
+            LOGGER.error("Transmission instance refused torrent")
+            raise ClientNotWorking(
+                BrokenClientReason.FAILED_PROCESSING_RESPONSE
             )
 
-        result = self.__api_request(
-            ssn, self._base_url,
-            method="torrent_add",
-            params={
-                "filename": download_link,
-                "paused": False,
-                "download_dir": target_folder
-            }
-        ).json()["result"]
-
-        added = result.get("torrent_added") or result.get("torrent_duplicate")
-        t_hash = added.get("hash_string")
-        self.statuses[t_hash] = None
-        self.fail_timestamps[t_hash] = None
-        self._update_statuses()
+        t_hash = added["hash_string"]
+        self._track(t_hash, just_added=True)
         return t_hash
 
-    def get_download(
-        self,
-        download_id: str
-    ) -> Union[ExternalDownloadStatus, None]:
-        if self.last_update + Constants.EXTERNAL_CLIENT_UPDATE_INTERVAL < time():
-            self._update_statuses()
-
-        return self.statuses[download_id]
-
     def delete_download(self, download_id: str, delete_files: bool) -> None:
-        ssn = self._get_session()
-
-        self.__api_request(
-            ssn, self._base_url,
-            method="torrent_remove",
-            params={
+        self.__get_result(
+            "torrent_remove",
+            {
                 "ids": [download_id],
                 "delete_local_data": delete_files
             }
         )
-
-        del self.statuses[download_id]
-        del self.fail_timestamps[download_id]
+        self.forget_download(download_id)
         return
 
     def on_shutdown(self) -> None:
-        if self._ssn is None:
-            return
-
-        ssn = self._get_session()
-        try:
-            self.__api_request(
-                ssn, self._base_url,
-                method="session_close",
-                params={}
-            )
-        finally:
-            ssn.close()
+        # Don't call the `session_close` method. That shuts down Transmission
+        # itself, which stops all seeding.
+        if self._ssn is not None:
+            self._ssn.close()
+            self._ssn = None
         return
 
     @classmethod

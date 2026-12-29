@@ -4,11 +4,14 @@
 The manager of external download clients and their base class
 """
 
+from abc import abstractmethod
 from importlib import import_module
 from os.path import basename, dirname, splitext
 from re import IGNORECASE, compile
 from sqlite3 import IntegrityError
-from typing import Any, Dict, List, Mapping, Tuple, Type, TypeVar, Union, cast
+from time import time
+from typing import (Any, Collection, Dict, List, Mapping, Sequence, Tuple,
+                    Type, TypedDict, TypeVar, Union, cast)
 
 import backend.implementations.external_clients as ec
 from backend.base.custom_exceptions import (ClientNotWorking,
@@ -16,14 +19,17 @@ from backend.base.custom_exceptions import (ClientNotWorking,
                                             ExternalClientDownloading,
                                             ExternalClientNotFound,
                                             InvalidKeyValue, KeyNotFound)
-from backend.base.definitions import (ClientTestResult, DownloadType,
+from backend.base.definitions import (ClientTestResult, Constants,
+                                      DownloadState, DownloadType,
                                       ExternalClientField,
                                       ExternalDownloadClient,
-                                      ExternalDownloadClientData)
+                                      ExternalDownloadClientData,
+                                      ExternalDownloadStatus)
 from backend.base.files import list_files
 from backend.base.helpers import normalize_base_url
 from backend.base.logging import LOGGER
 from backend.internals.db import get_db
+from backend.internals.settings import Settings
 
 ECF = ExternalClientField
 filename_magnet_link = compile(r'(?<=&dn=).*?(?=&)', IGNORECASE)
@@ -194,6 +200,218 @@ class BaseExternalClient(ExternalDownloadClient):
         except IntegrityError:
             raise ExternalClientDownloading(self._id)
 
+        return
+
+
+# region Base Torrent Client
+class ClientTorrent(TypedDict):
+    "The status of a torrent, as reported by the client"
+
+    state: Union[DownloadState, None]
+    "The state of the torrent, or `None` if the state is not known to us"
+
+    client_state: str
+    "The state as named by the client"
+
+    is_stalled: bool
+    "Whether the torrent should be downloading, but is making no progress"
+
+    size: int
+    progress: float
+    speed: float
+
+    storage: Union[str, None]
+    """
+    The path to the file/folder of the torrent itself, so NOT the folder that
+    it's in. `None` if the torrent doesn't have its own file/folder.
+    """
+
+
+def join_client_path(folder: str, name: str) -> str:
+    """Join two parts of a path on the system of an external client, which could
+    be on a different OS.
+
+    Args:
+        folder (str): The folder.
+        name (str): The name of the file or folder in it.
+
+    Returns:
+        str: The complete path.
+    """
+    separator = '\\' if '\\' in folder and '/' not in folder else '/'
+    return folder.rstrip('/\\') + separator + name
+
+
+class BaseTorrentClient(BaseExternalClient):
+    "Keeps track of torrents in a client"
+
+    ADD_GRACE_PERIOD = 120.0 # seconds
+    """
+    Clients could need some time before showing an added torrent. A torrent
+    missing in the client is only seen as removed after this time.
+    """
+
+    def __init__(self, client_id: int) -> None:
+        super().__init__(client_id)
+
+        self.last_update: float = 0.0
+        self.statuses: Dict[str, Union[ExternalDownloadStatus, None]] = {}
+        self.fail_timestamps: Dict[str, Union[float, None]] = {}
+        self.added_timestamps: Dict[str, float] = {}
+        self.settings = Settings()
+        return
+
+    @abstractmethod
+    def _list_torrents(
+        self,
+        torrent_ids: Union[Collection[str], None]
+    ) -> Dict[str, ClientTorrent]:
+        """Get the torrents that are in the client.
+
+        Args:
+            torrent_ids (Union[Collection[str], None]): Only get the torrents
+                with these IDs. Supply `None` to get all torrents.
+
+        Raises:
+            ClientNotWorking: Can't connect to client or got an unexpected
+                response.
+            CredentialInvalid: Credentials are invalid.
+
+        Returns:
+            Dict[str, ClientTorrent]: The torrent IDs mapped to their data.
+        """
+        ...
+
+    def _track(self, torrent_id: str, just_added: bool) -> None:
+        """Start keeping track of the status of a torrent.
+
+        Args:
+            torrent_id (str): The ID of the torrent.
+            just_added (bool): Whether the torrent was just added.
+        """
+        if just_added:
+            self.added_timestamps[torrent_id] = time()
+        self.fail_timestamps[torrent_id] = None
+        # Force update on next request
+        self.last_update = 0.0
+        self.statuses[torrent_id] = {} # type: ignore
+        return
+
+    def _update_statuses(self) -> None:
+        tracked_ids = list(self.statuses)
+        if not tracked_ids:
+            self.last_update = time()
+            return
+
+        torrents = self._list_torrents(tracked_ids)
+
+        for t_id in tracked_ids:
+            torrent = torrents.get(t_id)
+            if torrent is None:
+                is_new = (
+                    self.added_timestamps.get(t_id, 0.0)
+                    + self.ADD_GRACE_PERIOD
+                ) > time()
+                self.statuses[t_id] = {} if is_new else None # type: ignore
+                continue
+
+            self.added_timestamps.pop(t_id, None)
+
+            state = torrent['state']
+            if state is None:
+                # Never import or remove based on something we don't understand
+                LOGGER.warning(
+                    "Torrent client %s reports unknown state '%s'",
+                    self.title, torrent['client_state']
+                )
+                state = DownloadState.DOWNLOADING_STATE
+
+            if torrent['is_stalled'] and state != DownloadState.FAILED_STATE:
+                fail_timestamp = self.fail_timestamps.get(t_id)
+                if fail_timestamp is None:
+                    self.fail_timestamps[t_id] = time()
+                    state = DownloadState.DOWNLOADING_STATE
+
+                else:
+                    timeout = self.settings.sv.failing_download_timeout
+                    if timeout and time() - fail_timestamp > timeout:
+                        state = DownloadState.FAILED_STATE
+            else:
+                self.fail_timestamps[t_id] = None
+
+            self.statuses[t_id] = {
+                'size': torrent['size'],
+                'progress': torrent['progress'],
+                'speed': torrent['speed'],
+                'state': state,
+                'storage': torrent['storage']
+            }
+
+        self.last_update = time()
+        return
+
+    def find_torrent(self, torrent_ids: Sequence[str]) -> Union[str, None]:
+        """Check whether a torrent is already in the client. If so, start
+        keeping track of it.
+
+        Args:
+            torrent_ids (Sequence[str]): The IDs that the client could be using
+                for the torrent.
+
+        Raises:
+            ClientNotWorking: Can't connect to client.
+            CredentialInvalid: Credentials are invalid.
+
+        Returns:
+            Union[str, None]: The ID that the client uses for the torrent, or
+                `None` if it's not in the client.
+        """
+        torrents = self._list_torrents(torrent_ids)
+        for torrent_id in torrent_ids:
+            if torrent_id in torrents:
+                self._track(torrent_id, just_added=False)
+                return torrent_id
+        return None
+
+    def get_storage_paths(self) -> List[Union[str, None]]:
+        """Get the paths to the files and folders of all torrents in the client.
+
+        Raises:
+            ClientNotWorking: Can't connect to client.
+            CredentialInvalid: Credentials are invalid.
+
+        Returns:
+            List[Union[str, None]]: The paths, how the client sees them. It's
+                `None` for a torrent of which the path isn't known.
+        """
+        return [
+            t['storage']
+            for t in self._list_torrents(None).values()
+        ]
+
+    def get_download(
+        self,
+        download_id: str
+    ) -> Union[ExternalDownloadStatus, None]:
+        if download_id not in self.statuses:
+            self._track(download_id, just_added=False)
+
+        if (
+            self.last_update + Constants.EXTERNAL_CLIENT_UPDATE_INTERVAL
+            < time()
+        ):
+            self._update_statuses()
+
+        return self.statuses.get(download_id, {}) # type: ignore
+
+    def forget_download(self, download_id: str) -> None:
+        """Stop keeping track of a torrent. The torrent itself is not touched.
+
+        Args:
+            download_id (str): The ID of the torrent.
+        """
+        self.statuses.pop(download_id, None)
+        self.fail_timestamps.pop(download_id, None)
         return
 
 
@@ -550,6 +768,22 @@ class ExternalClients:
             (client_id)
         )
         return cls.instances[client_id]
+
+    @classmethod
+    def get_all_torrent_clients(cls) -> List[BaseTorrentClient]:
+        """Get all torrent clients, including the ones that are disabled.
+
+        Returns:
+            List[BaseTorrentClient]: The clients.
+        """
+        client_ids = get_db().execute(
+            "SELECT id FROM external_download_clients WHERE download_type = ?;",
+            (DownloadType.TORRENT.value,)
+        ).fetchall()
+        return [
+            cast(BaseTorrentClient, cls.get_client(client[0]))
+            for client in client_ids
+        ]
 
     @classmethod
     def get_least_used_client(

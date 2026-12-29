@@ -1,10 +1,11 @@
 # -*- coding: utf-8 -*-
 
-from typing import Sequence
+from typing import Sequence, Union
 
 from backend.base.definitions import (DownloadType, QueryBuilder,
                                       QueryKeys, SpecialVersion)
 from backend.implementations.query_builder_manager import QueryBuilders
+from backend.implementations.torrent_releases import get_publisher_name
 
 VOLUME_FORMATS = (
     "{title} ({year})",
@@ -39,6 +40,18 @@ GENERAL_ISSUE_FORMATS = SPECIFIC_ISSUE_FORMATS + ("{title}",)
 
 @QueryBuilders.register_builder(DownloadType.TORRENT)
 class TorrentQueryBuilder(QueryBuilder):
+    max_queries = 8
+
+    def pack_query(
+        self,
+        publisher: Union[str, None],
+        year: Union[int, None]
+    ) -> Union[str, None]:
+        publisher_name = get_publisher_name(publisher)
+        if not publisher_name or year is None:
+            return None
+        return f"{publisher_name} {year}"
+
     def _select_queries(self, query_keys: QueryKeys) -> Sequence[str]:
         if query_keys.special_version == SpecialVersion.TPB:
             return TPB_FORMATS

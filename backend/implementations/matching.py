@@ -15,7 +15,8 @@ from typing import TYPE_CHECKING, Dict, List, Mapping, Tuple, Union
 from backend.base.definitions import IssueData, SpecialVersion, VolumeMetadata
 from backend.base.file_extraction import special_version_regex
 from backend.base.helpers import force_range, strongly_normalize_string
-from backend.implementations.blocklist import blocklist_contains
+from backend.implementations.blocklist import (blocklist_contains,
+                                               blocklist_contains_release)
 
 if TYPE_CHECKING:
     from backend.base.definitions import (FilenameData, SearchResultData,
@@ -433,7 +434,11 @@ def check_search_result_match(
     """
     annual = 'annual' in volume_data.title.lower()
 
-    if blocklist_contains(result['link']):
+    identifier = result.get('identifier')
+    if (
+        blocklist_contains(result['link'])
+        or identifier and blocklist_contains_release(identifier)
+    ):
         return {'match': False, 'match_issue': 'Link is blocklisted'}
 
     if result['annual'] != annual:
