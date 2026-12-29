@@ -3,6 +3,7 @@
 from base64 import b64decode
 from os import listdir, makedirs, walk
 from os.path import exists, getsize, islink, join
+from random import Random
 from tempfile import TemporaryDirectory
 from typing import Dict, List
 from unittest import TestCase, skipUnless
@@ -11,7 +12,8 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 from backend.base.archives import (ArchiveError, ArchiveToolMissing,
                                    extract_archive, is_archive_tool_installed,
-                                   list_archive, read_from_archive)
+                                   is_rar_intact, list_archive,
+                                   read_from_archive)
 from backend.base.definitions import Constants
 
 # Both contain ComicInfo.xml, 'Page [01].jpg', '-dash.jpg', 'sub/é.jpg' and
@@ -226,3 +228,36 @@ class RarTests(ArchiveTestCase):
         self.write(RAR5)
         with self.assertRaises(ArchiveError):
             read_from_archive(self.archive, '--use-compress-program=id')
+
+
+@skipUnless(is_archive_tool_installed(), 'bsdtar is needed')
+class checking_rar_files(ArchiveTestCase):
+    def is_intact(self, content: bytes) -> bool:
+        with open(self.archive, 'wb') as f:
+            f.write(content)
+        with patch.object(Constants, 'ARCHIVE_LIST_TIMEOUT', 10.0):
+            return is_rar_intact(self.archive)
+
+    def test_intact(self):
+        for rar in (RAR4, RAR5):
+            self.assertTrue(self.is_intact(b64decode(rar)))
+
+    def test_damaged(self):
+        "At any position, while the tool itself often doesn't notice it"
+        for rar in (RAR4, RAR5):
+            good = b64decode(rar)
+            self.assertFalse(
+                self.is_intact(good.replace(b'page one', b'page 0ne'))
+            )
+            # The size of the end of archive block
+            for size in range(0, len(good) - 7, 9):
+                self.assertFalse(self.is_intact(good[:size]), size)
+
+    def test_garbage(self):
+        good = b64decode(RAR5)
+        random = Random(1)
+        for start in (b'Rar!\x1A\x07\x00', b'Rar!\x1A\x07\x01\x00'):
+            for _ in range(20):
+                self.assertFalse(self.is_intact(start + random.randbytes(300)))
+        self.assertFalse(self.is_intact(good[:8] + b'\xff' * 50))
+        self.assertFalse(self.is_intact(b'PK\x03\x04' + b'0' * 50))

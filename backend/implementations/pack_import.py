@@ -12,28 +12,32 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from os import stat
 from os.path import (basename, dirname, exists, getsize, isdir, isfile,
-                     join, relpath)
+                     islink, join, realpath, relpath)
 from re import IGNORECASE, compile
+from sqlite3 import OperationalError
 from tempfile import TemporaryDirectory
+from time import sleep
 from typing import (TYPE_CHECKING, Collection, Dict, List, Sequence, Set,
                     Tuple, Union)
 from zipfile import BadZipFile, ZipFile
 from zlib import error as zlib_error
 
 from backend.base.archives import (ArchiveError, is_archive_tool_installed,
-                                   list_archive_files, open_from_archive)
+                                   is_rar_intact, list_archive_files,
+                                   open_from_archive)
 from backend.base.atomic import (TEMP_PREFIX, commit_new, commit_replace,
                                  copy_to_temp, has_free_space,
                                  link_or_copy_to_temp, remove_quietly,
                                  stream_to_temp)
 from backend.base.custom_exceptions import IssueNotFound
-from backend.base.definitions import FileConstants, SpecialVersion
+from backend.base.definitions import (Constants, FileConstants,
+                                      SpecialVersion)
 from backend.base.file_extraction import (cover_regex, extract_filename_data,
                                           refine_special_version)
 from backend.base.files import (create_folder, delete_empty_parent_folders,
                                 extensionless_filepath,
                                 folder_is_inside_folder, get_archive_mimetype,
-                                list_files, recognize_extension)
+                                is_link_inside, list_files, recognize_extension)
 from backend.base.helpers import (extract_year_from_date, force_range,
                                   sanitize_filename)
 from backend.base.logging import LOGGER
@@ -319,7 +323,9 @@ def collect_units(
         units = []
         page_folders: Dict[str, List[str]] = {}
         parent = dirname(source.rstrip('/\\'))
-        for file in sorted(list_files(source, FileConstants.CONTENT_EXTENSIONS)):
+        for file in sorted(list_files(
+            source, FileConstants.CONTENT_EXTENSIONS, is_untrusted=True
+        )):
             inner_name = relpath(file, source)
             if _is_junk(inner_name):
                 continue
@@ -758,7 +764,8 @@ def _is_intact_comic(content_file: str, extension: str) -> Union[bool, None]:
 
     Returns:
         Union[bool, None]: Whether it's an intact comic with pages, or `None` if
-            we can't check that for this type of file.
+            we can't check that for this type of file, or if it's a rar file
+            that is damaged or that isn't supported completely.
     """
     archive_type = get_archive_mimetype(content_file)
     if archive_type is None:
@@ -778,10 +785,17 @@ def _is_intact_comic(content_file: str, extension: str) -> Union[bool, None]:
                 if zip.testzip() is not None:
                     return False
 
-        return any(
+        has_pages = any(
             _is_image(name) and not _is_junk(name)
             for name in list_archive(content_file) or ()
         )
+        if (
+            has_pages
+            and archive_type == 'rar'
+            and not is_rar_intact(content_file)
+        ):
+            return None
+        return has_pages
 
     except (BadZipFile, OSError, RuntimeError, ValueError,
             NotImplementedError, EOFError, zlib_error):
@@ -826,12 +840,19 @@ def _bind_file(filepath: str, issue_ids: Set[int], strict: bool) -> None:
     return
 
 
+def _remove_new_files(files: Collection[str], volume_folder: str) -> None:
+    for file in files:
+        remove_quietly(file)
+        delete_empty_parent_folders(dirname(file), volume_folder)
+    return
+
+
 def _place_units(
     selection: Sequence[SelectedUnit],
     volume_data: VolumeData,
     default_name: Union[str, None],
     protect_source: bool
-) -> Dict[str, Tuple[IssueData, ...]]:
+) -> Tuple[Dict[str, Tuple[IssueData, ...]], List[str]]:
     """Put the selected comics in the volume folder. First everything is copied
     to hidden files, and only when that succeeded they get their final name. If
     even that fails, everything is put back. So on a failure, nothing is left
@@ -853,8 +874,9 @@ def _place_units(
             a good one while it isn't a readable comic.
 
     Returns:
-        Dict[str, Tuple[IssueData, ...]]: The resulting files, mapped to the
-            issues that they're for.
+        Tuple[Dict[str, Tuple[IssueData, ...]], List[str]]: The resulting files,
+            mapped to the issues that they're for, and the ones of those that
+            didn't replace an existing file.
     """
     settings = Settings().sv
     volume_folder = volume_data.folder
@@ -972,9 +994,7 @@ def _place_units(
             result[target] = issues
 
     except BaseException as e:
-        for target in placed:
-            remove_quietly(target)
-            delete_empty_parent_folders(dirname(target), volume_folder)
+        _remove_new_files(placed, volume_folder)
         for target, backup in replaced.items():
             try:
                 commit_replace(backup, target)
@@ -994,10 +1014,50 @@ def _place_units(
         for backup in replaced.values():
             remove_quietly(backup)
 
-    return result
+    return result, placed
 
 
 # region Importing
+def _register_files(
+    volume_id: int,
+    files: Dict[str, Tuple[IssueData, ...]],
+    strict: bool
+) -> None:
+    """Match the files in the volume folder to the issues that they were imported
+    for. Tried multiple times when the database is locked.
+
+    Args:
+        volume_id (int): The ID of the volume.
+        files (Dict[str, Tuple[IssueData, ...]]): The files, mapped to the issues
+            that they're for.
+        strict (bool): Also correct a match to other issues.
+
+    Raises:
+        OperationalError: The database keeps failing.
+    """
+    for tries_left in reversed(range(Constants.DB_FAILURE_RETRIES)):
+        try:
+            scan_files(
+                volume_id,
+                filepath_filter=list(files),
+                update_websocket=True
+            )
+            for file, issues in files.items():
+                if _is_image(file) or not issues:
+                    continue
+                _bind_file(file, {i.id for i in issues}, strict)
+                FilesDB.update_size(file)
+            commit()
+            return
+
+        except OperationalError:
+            get_db().connection.rollback()
+            if not tries_left:
+                raise
+            LOGGER.warning('Database failed while importing, trying again')
+            sleep(Constants.DB_FAILURE_DELAY)
+
+
 def import_files(
     source: str,
     volume_id: int,
@@ -1030,6 +1090,12 @@ def import_files(
     """
     if not exists(source):
         raise ImportFailure('The downloaded files could not be found')
+
+    source = source.rstrip('/\\') or source
+    if islink(source) and not is_link_inside(
+        source, realpath(dirname(source))
+    ):
+        raise ImportFailure('The download is a link to somewhere else')
 
     settings = Settings().sv
     volume = Volume(volume_id)
@@ -1092,22 +1158,21 @@ def import_files(
             'Importing %d of the %d comics in the download',
             len(selection), len(units)
         )
-        files = _place_units(
+        files, new_files = _place_units(
             selection, volume_data, single_name, protect_source
         )
 
     register_own_files(files)
-    scan_files(
-        volume_id,
-        filepath_filter=list(files),
-        update_websocket=True
-    )
-    for file, issues in files.items():
-        if _is_image(file) or not issues:
-            continue
-        _bind_file(file, {i.id for i in issues}, strict)
-        FilesDB.update_size(file)
-    commit()
+    try:
+        _register_files(volume_id, files, strict)
+    except BaseException:
+        # Otherwise they'd be there twice when it's imported again
+        LOGGER.error(
+            'Removing the %d new files again, as registering them failed',
+            len(new_files)
+        )
+        _remove_new_files(new_files, volume_data.folder)
+        raise
 
     return list(files)
 
