@@ -196,6 +196,32 @@ class keeping_torrents_seeding(QueueTestCase):
         self.assertIn(self.torrent, self.client.add_requests[0])
         self.assertNotIn(b'name="urls"', self.client.add_requests[0])
 
+    def test_folder_with_one_file(self):
+        """The client then gives the path to the file. It should still be
+        treated as a folder, so the file is checked and keeps its name."""
+        self.client.put(
+            self.infohash, 'stalledUP', join(self.storage, ISSUE_FILE)
+        )
+        torrent = self.client.torrents[self.infohash]
+        torrent['save_path'] = self.download_folder
+        client = ExternalClients.get_all_torrent_clients()[0]
+        for name, storage in (
+            # Folder could be of others too, so only the file is certain
+            ('Other', join(self.storage, ISSUE_FILE)),
+            ('Example', join(self.storage, ISSUE_FILE)),
+            ('Example Pack', self.storage)
+        ):
+            torrent['name'] = name
+            self.assertEqual(
+                client.get_all_torrents()[self.infohash]['storage'], storage
+            )
+
+        self.grab()
+        self.wait_until_done()
+        self.assert_done()
+        self.assert_imported()
+        self.assert_torrent_untouched()
+
     def test_api_key_not_shown(self):
         download, = self.grab()
         self.assertNotIn('apikey', str(download))

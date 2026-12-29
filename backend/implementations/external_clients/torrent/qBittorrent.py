@@ -260,6 +260,19 @@ class qBittorrent(BaseTorrentClient):
                         # another one as long as the torrent isn't complete.
                         storage, folder = None, shared_folder
 
+                    elif storage and shared_folder and torrent.get('name'):
+                        # For a folder with only one file, the path is the
+                        # file. Only the folder of the torrent itself is
+                        # certain to not be used by others.
+                        own_folder = '/'.join((
+                            shared_folder.replace('\\', '/').rstrip('/'),
+                            torrent['name']
+                        ))
+                        if storage.replace('\\', '/').startswith(
+                            own_folder + '/'
+                        ):
+                            storage = storage[:len(own_folder)]
+
                 result[torrent['hash']] = {
                     'state': self.state_mapping.get(torrent['state']),
                     'client_state': torrent['state'],
