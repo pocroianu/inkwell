@@ -885,6 +885,13 @@ class Volume:
         # ON DELETE CASCADE will take care of issues
         get_db().execute("DELETE FROM volumes WHERE id = ?", (self.id,))
 
+        if Settings().sv.reader_folder:
+            from backend.implementations.reader_export import \
+                handle_deleted_volume
+
+            commit()
+            handle_deleted_volume(self.id, volume_data.comicvine_id)
+
         return
 
     def __repr__(self) -> str:
@@ -1644,6 +1651,11 @@ def refresh_and_scan(
         for processed_volume_id, _ in cv_to_id_fetch.values():
             export_volume_metadata(processed_volume_id)
 
+    if Settings().sv.reader_folder:
+        from backend.implementations.reader_export import export_volumes
+
+        export_volumes([v[0] for v in cv_to_id_fetch.values()])
+
     return
 
 
@@ -1697,6 +1709,16 @@ def delete_issue_file(file_id: int) -> None:
             ((i,) for i in not_downloaded_issues)
         )
 
+    covered_issues: List[int] = first_of_subarrays(cursor.execute(
+        "SELECT issue_id FROM issues_files WHERE file_id = ?;",
+        (file_id,)
+    ))
     FilesDB.delete_file(file_id)
+
+    if volume_id and covered_issues and Settings().sv.reader_folder:
+        from backend.implementations.reader_export import handle_deleted_file
+
+        commit()
+        handle_deleted_file(volume_id, covered_issues)
 
     return

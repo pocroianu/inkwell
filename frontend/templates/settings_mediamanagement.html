@@ -159,6 +159,64 @@
 					</tr>
 				</tbody>
 			</table>
+			<h2>Importing</h2>
+			<table class="fold-table">
+				<tbody>
+					<tr>
+						<th><label for="import-monitored-input">Import Only <br>Monitored Issues</label></th>
+						<td>
+							<input type="checkbox" id="import-monitored-input">
+							<p>If a download has multiple issues, only import the issues that are monitored and not downloaded yet, or that were specifically selected for download. Duplicates and separate covers are skipped. If nothing matches, then nothing is imported and the download is kept. If disabled, all files matching the volume are imported.</p>
+						</td>
+					</tr>
+				</tbody>
+			</table>
+			<h2>Reader Folder</h2>
+			<p>Publish the downloaded files of monitored issues in a separate folder, with a clean structure, for a reader application. Files in that folder that weren't put there by Inkwell are never changed.</p>
+			<table class="fold-table">
+				<tbody>
+					<tr>
+						<th><label for="reader-folder-input">Reader Folder</label></th>
+						<td>
+							<input type="text" id="reader-folder-input" spellcheck="false">
+							<p id="reader-folder-error" class="error hidden">*Folder doesn't exist, isn't writable or overlaps with a root folder, volume folder or the download folder</p>
+							<p>Leave empty to disable. The folder must exist. It can be inside a root folder, but not be a root folder or be inside a volume folder. Save the settings before using the button below.</p>
+							<button type="button" id="export-reader-all">Export all volumes to reader</button>
+						</td>
+					</tr>
+					<tr>
+						<th><label for="reader-link-mode-input">Publish Method</label></th>
+						<td>
+							<select id="reader-link-mode-input">
+								<option value="copy">Copy</option>
+								<option value="hardlink">Hardlink</option>
+							</select>
+							<p>Hardlinks don't take up extra space, but changes made to a file by the reader application also change the file in the library. If hardlinking isn't possible, the file is copied.</p>
+						</td>
+					</tr>
+					<tr>
+						<th><label for="reader-sidecar-input">Export Metadata Files</label></th>
+						<td>
+							<input type="checkbox" id="reader-sidecar-input">
+							<p>Put a JSON metadata file, as supported by Grimmory, next to each published file. Metadata files that are changed by something else are not overwritten.</p>
+						</td>
+					</tr>
+					<tr>
+						<th><label for="reader-webhook-url-input">Webhook URL</label></th>
+						<td>
+							<input type="text" id="reader-webhook-url-input" spellcheck="false" placeholder="https://...">
+							<p>Send a POST request to this URL after files in the reader folder changed. Leave empty to disable.</p>
+						</td>
+					</tr>
+					<tr>
+						<th><label for="reader-webhook-token-input">Webhook Token</label></th>
+						<td>
+							<input type="password" id="reader-webhook-token-input" autocomplete="new-password">
+							<p>Sent as bearer token with the webhook. Optional.</p>
+						</td>
+					</tr>
+				</tbody>
+			</table>
 			<h2>Converting</h2>
 			<p>The "Converting" feature allows you to change the format of your files (e.g. from cbr to cbz). Extracting archive files also falls under "converting".</p>
 			<table class="fold-table">

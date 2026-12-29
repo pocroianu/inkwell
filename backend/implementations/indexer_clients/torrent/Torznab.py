@@ -59,7 +59,7 @@ class TorznabIndexer(BaseIndexerClient):
         torrents of a private tracker.
 
         Args:
-            item (ElementTree.Element): The item.
+            item (Element): The item.
             torznab_keys (Dict[str, str]): The torznab attributes of the item.
             title (str): The title of the item.
             web_link (Union[str, None]): The link to the page of the release.
@@ -190,7 +190,7 @@ class TorznabIndexer(BaseIndexerClient):
             "auto_ignore": is_vip and bool(self._skip_vip)
         }
 
-    async def __fetch_items(self, query: str) -> List[ElementTree.Element]:
+    async def __fetch_items(self, query: str) -> List[Element]:
         """Make a search request, while keeping the load on the indexer low:
         respect the search interval, back off when asked to, don't retry and
         reuse the response for identical queries.
@@ -199,7 +199,7 @@ class TorznabIndexer(BaseIndexerClient):
             query (str): The query to search for.
 
         Returns:
-            List[ElementTree.Element]: The items found. Empty if the request
+            List[Element]: The items found. Empty if the request
                 failed or shouldn't be made at the moment.
         """
         url = self._url + (self._api_path or '')

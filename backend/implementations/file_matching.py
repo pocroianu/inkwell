@@ -110,6 +110,13 @@ def scan_files(
         folder=volume_data.folder,
         ext=FileConstants.SCANNABLE_EXTENSIONS
     )
+    if settings.reader_folder:
+        # Is not allowed to be in a volume folder, but never import our own copies
+        folder_contents = [
+            f for f in folder_contents
+            if not folder_is_inside_folder(settings.reader_folder, f)
+        ]
+
     for file in filtered_iter(folder_contents, set(filepath_filter)):
         if file in manually_matched_files:
             # File already manually matched to issue(s)

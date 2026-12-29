@@ -495,6 +495,12 @@ class RootFolderFullStatus(StatusHandler):
         }
 
 
+@StatusHandlers.register_handler(StatusType.IMPORT_FAILED)
+class ImportFailedStatus(RootFolderFullStatus):
+    """Status handler for downloads of which nothing could be imported. The
+    subtype is the title of the download and the reason. Stays until cleared."""
+
+
 @StatusHandlers.register_handler(StatusType.CF_CHALLENGE_WITH_NO_FS)
 class CFChallengeWithNoFSStatus(StatusHandler):
     def __init__(self, status_type: StatusType) -> None:

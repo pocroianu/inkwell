@@ -1,0 +1,22 @@
+services:
+  inkwell:
+    image: ghcr.io/pocroianu/inkwell:latest
+    container_name: inkwell
+    restart: unless-stopped
+    # Must be able to write to the folders below
+    user: 1000:1000
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ['no-new-privileges:true']
+    tmpfs: [/tmp]
+    environment:
+      TZ: Etc/UTC
+      # Address of your reverse proxy, if you have one
+      # INKWELL_TRUSTED_PROXIES: 172.18.0.2
+    volumes:
+      - /path/to/db:/app/db
+      - /path/to/logs:/app/logs
+      - /path/to/download_folder:/app/temp_downloads
+      - /path/to/comics:/comics
+    ports:
+      - 127.0.0.1:5656:5656

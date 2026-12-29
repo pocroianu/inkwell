@@ -38,14 +38,16 @@ def extract_files_from_folder(
 ) -> List[str]:
     """Move files out of the source folder in to the volume folder, but only if
     they match to the volume. Otherwise they are deleted. The source folder
-    is always deleted afterwards.
+    is deleted afterwards, unless no file matches to the volume: then nothing is
+    changed.
 
     Args:
         source_folder (str): The folder to extract files out of.
         volume_id (int): The ID of the volume for which the files should be.
 
     Returns:
-        List[str]: The filepaths of the files that were extracted.
+        List[str]: The filepaths of the files that were extracted. Empty if no
+            file matches to the volume.
     """
     folder_contents = list_files(
         source_folder,
@@ -66,9 +68,9 @@ def extract_files_from_folder(
 
     if not relevant_files:
         LOGGER.warning(
-            "No relevant files found in folder. Keeping all media files."
+            "No relevant files found in folder, so nothing is extracted"
         )
-        relevant_files = folder_contents
+        return []
 
     LOGGER.debug(f'Relevant files: {relevant_files}')
 
@@ -355,6 +357,10 @@ def zip_to_folder(file: str) -> List[str]:
         )
         commit()
 
+    else:
+        # Nothing matched so keep the archive
+        return [file]
+
     delete_file_folder(file)
     delete_empty_parent_folders(dirname(file), volume_folder)
 
@@ -436,6 +442,10 @@ def rar_to_folder(file: str) -> List[str]:
             filepath_filter=resulting_files
         )
         commit()
+
+    else:
+        # Nothing matched so keep the archive
+        return [file]
 
     delete_file_folder(file)
     delete_empty_parent_folders(dirname(file), volume_folder)

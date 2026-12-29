@@ -11,6 +11,7 @@ RAR files, nor reading solid RAR4, encrypted and multi-volume archives.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from os import environ, sep, stat, utime
 from os.path import abspath, dirname, getsize, isfile, join
 from shutil import disk_usage, which
@@ -20,7 +21,7 @@ from tarfile import TarError, TarInfo, open as tar_open
 from tempfile import TemporaryFile
 from threading import Timer
 from time import time
-from typing import IO, Dict, List, Union
+from typing import IO, Dict, Iterator, List, Union
 from zipfile import BadZipFile, ZipFile
 from zlib import error as ZlibError
 
@@ -204,8 +205,10 @@ def _get_env() -> Dict[str, str]:
     return {**environ, "LC_ALL": "C.UTF-8"}
 
 
-def _list_rar(archive_file: str) -> List[str]:
-    command = _get_command('-t', '-f', abspath(archive_file))
+def _list_rar(archive_file: str, verbose: bool = False) -> List[str]:
+    command = _get_command(
+        '-tv' if verbose else '-t', '-f', abspath(archive_file)
+    )
     try:
         result = run(
             command,
@@ -225,11 +228,38 @@ def _list_rar(archive_file: str) -> List[str]:
     return result.stdout.decode(errors='replace').splitlines()
 
 
-def _read_from_rar(archive_file: str, name: str, max_size: int) -> bytes:
+def _list_rar_sizes(archive_file: str) -> Dict[str, int]:
+    # The verbose listing has the size and the normal one the exact name
+    names = _list_rar(archive_file)
+    details = _list_rar(archive_file, verbose=True)
+    if len(names) != len(details):
+        raise ArchiveError("Failed to list RAR file: listings don't match")
+
+    result: Dict[str, int] = {}
+    for name, line in zip(names, details):
+        # Permissions, link count, user, group, size, date and name
+        columns = line.split(None, 5)
+        if (
+            len(columns) != 6
+            or not columns[4].isdigit()
+            or not line.endswith(name)
+        ):
+            # Hard links have a suffix. They can't be read on their own.
+            continue
+        if line.startswith('-'):
+            result[name] = int(columns[4])
+    return result
+
+
+def _get_read_command(archive_file: str, name: str) -> List[str]:
     pattern = ''.join('\\' + c if c in '\\*?[]' else c for c in name)
-    command = _get_command(
+    return _get_command(
         '-x', '-O', '-f', abspath(archive_file), '--fast-read', '--', pattern
     )
+
+
+def _read_from_rar(archive_file: str, name: str, max_size: int) -> bytes:
+    command = _get_read_command(archive_file, name)
     try:
         process = Popen(
             command,
@@ -434,6 +464,103 @@ def read_from_archive(
     if len(content) > max_size:
         raise ArchiveError(f"File in archive is too large: {name}")
     return content
+
+
+def list_archive_files(archive_file: str) -> Dict[str, int]:
+    """Get the names and sizes of the files in a ZIP or RAR file. Folders and
+    links are left out.
+
+    Args:
+        archive_file (str): The path to the archive.
+
+    Raises:
+        ArchiveError: Failed to read the archive.
+
+    Returns:
+        Dict[str, int]: The names mapped to the size that the archive claims.
+    """
+    if _get_type(archive_file) == 'rar':
+        return _list_rar_sizes(archive_file)
+
+    try:
+        with ZipFile(archive_file, 'r') as zip:
+            return {
+                e.filename: e.file_size
+                for e in zip.infolist()
+                if not (e.is_dir() or _is_zip_link(e.external_attr))
+            }
+    except ZIP_ERRORS as e:
+        raise ArchiveError(f"Failed to list ZIP file: {e}") from e
+
+
+class _LimitedReader:
+    "Reads a file in an archive, and raises when it's larger than reasonable"
+
+    def __init__(self, source: IO[bytes], limits: _ExtractionLimits) -> None:
+        self.source = source
+        self.limits = limits
+        return
+
+    def read(self, size: int = CHUNK_SIZE) -> bytes:
+        chunk = self.source.read(size)
+        self.limits.add_size(len(chunk))
+        return chunk
+
+
+@contextmanager
+def open_from_archive(
+    archive_file: str,
+    name: str,
+    folder: str
+) -> Iterator[_LimitedReader]:
+    """Read one, possibly large, file inside a ZIP or RAR file. Whether all of
+    it could be read is only known after leaving the context, so don't use what
+    was read before that.
+
+    Args:
+        archive_file (str): The path to the archive.
+        name (str): The name of the file, as given by `list_archive_files()`.
+        folder (str): The existing folder that the content will be written to.
+            Used to check the free disk space.
+
+    Raises:
+        ArchiveError: Failed to read the file, or it's unreasonably large.
+
+    Yields:
+        Iterator[_LimitedReader]: The object to read from.
+    """
+    limits = _ExtractionLimits(archive_file, folder)
+    if _get_type(archive_file) == 'zip':
+        try:
+            with ZipFile(archive_file, 'r') as zip, zip.open(name) as f:
+                yield _LimitedReader(f, limits)
+        except (*ZIP_ERRORS, KeyError) as e:
+            raise ArchiveError(f"Failed to read file in ZIP file: {e}") from e
+        return
+
+    process = Popen(
+        _get_read_command(archive_file, name),
+        stdin=DEVNULL, stdout=PIPE, stderr=DEVNULL,
+        env=_get_env()
+    )
+    timer = Timer(
+        Constants.ARCHIVE_LIST_TIMEOUT
+        + getsize(archive_file) / Constants.ARCHIVE_MIN_SPEED,
+        process.kill
+    )
+    timer.daemon = True
+    timer.start()
+    try:
+        yield _LimitedReader(process.stdout, limits) # type: ignore
+        # All of it was read, so the tool is about to exit by itself
+        if process.stdout.read(1) or process.wait() != 0: # type: ignore
+            raise ArchiveError(f"Failed to read file in RAR file: {name}")
+    finally:
+        timer.cancel()
+        process.stdout.close() # type: ignore
+        process.kill()
+        process.wait()
+    return
 
 
 def extract_archive(archive_file: str, folder: str) -> None:

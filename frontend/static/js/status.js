@@ -52,6 +52,10 @@ const statusDescs = {
 		desc: 'Root folder is full',
 		subTypeLabels: {}
 	},
+	import_failed: {
+		desc: 'Download not imported, files are kept',
+		subTypeLabels: {}
+	},
 	cf_challenge_with_no_fs: {
 		desc: 'CloudFlare challenge encountered and FlareSolverr is not set up',
 		subTypeLabels: {}

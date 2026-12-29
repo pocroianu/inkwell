@@ -186,6 +186,11 @@ class RootFolders(metaclass=Singleton):
         ):
             raise RootFolderInvalid(folder)
 
+        # Reader folder can be inside a root folder, but not the other way around
+        reader_folder = Settings().sv.reader_folder
+        if reader_folder and folder_is_inside_folder(reader_folder, folder):
+            raise RootFolderInvalid(folder)
+
         root_folder_id = get_db().execute(
             "INSERT INTO root_folders(folder) VALUES (?)",
             (folder,)

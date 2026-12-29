@@ -185,6 +185,8 @@ class ComicVine:
         'team_credits',
         'location_credits',
         'story_arc_credits',
+        'store_date',
+        'cover_date'
     ))
     search_field_list = ','.join((
         'aliases',
@@ -442,7 +444,9 @@ class ComicVine:
             'characters': names('character_credits'),
             'teams': names('team_credits'),
             'locations': names('location_credits'),
-            'storyarc': names('story_arc_credits')
+            'storyarc': names('story_arc_credits'),
+            'store_date': metadata_output.get('store_date') or None,
+            'cover_date': metadata_output.get('cover_date') or None
         }
 
         for person in metadata_output["person_credits"]:

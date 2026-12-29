@@ -176,6 +176,11 @@ function mapButtons(id) {
 			'icon': `${url_base}/static/img/metadata.svg`,
 			'loading_icon': `${url_base}/static/img/loading.svg`
 		};
+		task_to_button[`export_reader#${id}`] = {
+			'button': document.querySelector('#export-reader-button'),
+			'icon': `${url_base}/static/img/upload.svg`,
+			'loading_icon': `${url_base}/static/img/loading.svg`
+		};
 
 		document.querySelectorAll('.issue-entry').forEach(entry => {
 			task_to_button[`auto_search_issue#${id}#${entry.dataset.id}`] = {

@@ -1,57 +1,30 @@
-ARG DISTRO=bookworm
-ARG PYTHON=3.13
+ARG BASE=python:3.13-slim-trixie@sha256:8ecf205d1da0963036b80808e1d91b2a92c6eb305ecf9e663b5b4934e33d0f1f
 
-FROM python:${PYTHON}-slim-${DISTRO} AS python
+FROM ${BASE} AS builder
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential
+COPY requirements.lock /tmp/
+# Every package, including what it depends on, is pinned to a hash
+RUN pip install --no-cache-dir --no-compile --require-hashes \
+        --prefix=/install -r /tmp/requirements.lock
 
-# --- Build Stage ---
-FROM rust:slim-${DISTRO} AS builder
-WORKDIR /wheels
-
-# Install Build Dependencies
-RUN --mount=target=/var/lib/apt/lists,type=cache,sharing=private \
-    --mount=target=/var/cache/apt,type=cache,sharing=private \
-    apt-get update && \
-    apt-get install -y --no-install-recommends \
-        build-essential libssl-dev libffi-dev pkg-config
-
-# Copy Python From Python Stage
-COPY --from=python /usr/local /usr/local
-COPY --from=python /usr/lib /usr/lib
-COPY --from=python /lib /lib
-COPY --from=python /etc /etc
-
-# Compile Wheels
-COPY requirements.txt .
-RUN pip3 wheel --wheel-dir=/wheels -r requirements.txt
-
-# --- Runtime Stage ---
-FROM python:${PYTHON}-slim-${DISTRO} AS runtime
+FROM ${BASE} AS runtime
+# libarchive-tools has bsdtar, which reads RAR files
+RUN apt-get update && \
+    apt-get upgrade -y && \
+    apt-get install -y --no-install-recommends libarchive-tools tzdata && \
+    rm -rf /var/lib/apt/lists/* && \
+    pip uninstall -y pip && \
+    groupadd -g 1000 inkwell && \
+    useradd -u 1000 -g inkwell -d /nonexistent -M -s /usr/sbin/nologin inkwell && \
+    install -d -o inkwell -g inkwell /app/db /app/logs /app/temp_downloads
+COPY --from=builder /install /usr/local
 WORKDIR /app
+COPY . .
 
-# Install Runtime Dependencies
-RUN --mount=target=/var/lib/apt/lists,type=cache,sharing=private \
-    --mount=target=/var/cache/apt,type=cache,sharing=private \
-    apt-get update && \
-    apt-get full-upgrade -y && \
-    apt-get autoremove -y
-COPY --from=tianon/gosu /gosu /usr/local/bin/
-
-# Install Compiled Wheels
-RUN --mount=from=builder,source=/wheels,target=/wheels \
-    --mount=type=cache,target=/root/.cache/pip,sharing=private \
-    pip3 install --no-index --find-links=/wheels -r /wheels/requirements.txt
-
-RUN groupadd -g 1000 inkwell && \
-    useradd -u 1000 -g inkwell -d /nonexistent -M -s /bin/bash inkwell && \
-    mkdir -p /app/db /app/logs /app/temp_downloads
-
-COPY --chmod=755 . .
-
-ENV PUID=0 \
-    PGID=0 \
-    TZ=UTC
-
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 TZ=UTC
+# To run as another user, use `user:` of Docker (Compose)
+USER 1000:1000
 EXPOSE 5656
-
-ENTRYPOINT ["/app/entrypoint.sh"]
+HEALTHCHECK --interval=60s --timeout=6s --start-period=60s \
+    CMD ["python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5656/api/public', timeout=4)"]
 CMD ["python3", "/app/Inkwell.py", "--LogFolder", "/app/logs"]

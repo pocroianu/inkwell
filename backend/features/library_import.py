@@ -33,6 +33,7 @@ from backend.implementations.root_folders import RootFolders
 from backend.implementations.volumes import Library
 from backend.internals.db import commit
 from backend.internals.db_models import FilesDB
+from backend.internals.settings import Settings
 
 cv_issue_link_regex = compile(
     r"https://comicvine.gamespot.com/[^/]+/4000-(\d+)"
@@ -321,8 +322,13 @@ def propose_library_import(
     folders = set()
     image_folders = set()
     unimported_files: Dict[str, FilenameData] = {}
+    reader_folder = Settings().sv.reader_folder
     for f in all_files:
         if f in imported_files:
+            continue
+
+        if reader_folder and folder_is_inside_folder(reader_folder, f):
+            # Copies of files that already are in the library
             continue
 
         d = abspath(dirname(f))
