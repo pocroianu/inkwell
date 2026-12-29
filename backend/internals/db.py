@@ -516,7 +516,10 @@ CREATE TABLE IF NOT EXISTS indexer_clients(
 
     api_path VARCHAR(255),
     api_key VARCHAR(255),
-    categories VARCHAR(255)
+    categories VARCHAR(255),
+
+    skip_vip BOOL,
+    min_search_interval INTEGER
 );
 CREATE TABLE IF NOT EXISTS external_download_clients(
     id INTEGER PRIMARY KEY,
@@ -546,6 +549,13 @@ CREATE TABLE IF NOT EXISTS download_queue(
     web_link TEXT,
     web_title TEXT,
     web_sub_title TEXT,
+
+    issue_id INTEGER,
+    external_id VARCHAR(255),
+    torrent_name TEXT,
+    torrent_file BLOB,
+    was_in_client BOOL,
+    files_copied BOOL,
 
     FOREIGN KEY (external_client_id) REFERENCES external_download_clients(id),
     FOREIGN KEY (volume_id) REFERENCES volumes(id)

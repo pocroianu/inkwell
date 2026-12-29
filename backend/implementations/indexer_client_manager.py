@@ -25,6 +25,15 @@ from backend.internals.db import get_db
 
 ICF = IndexerClientField
 
+OPTIONAL_FIELDS: Dict[IndexerClientField, Any] = {
+    ICF.SKIP_VIP: False,
+    ICF.MIN_SEARCH_INTERVAL: 0
+}
+"Fields that don't have to be given, and the value that is then used"
+
+MAX_SEARCH_INTERVAL = 3600 # seconds
+"The maximum value of the minimum search interval"
+
 
 def _validate_indexer_data(
     data: Mapping[str, Any],
@@ -36,6 +45,10 @@ def _validate_indexer_data(
 
         if key not in required_tokens:
             filtered_data[key.value] = None
+            continue
+
+        if key in OPTIONAL_FIELDS and data.get(key.value) is None:
+            filtered_data[key.value] = OPTIONAL_FIELDS[key]
             continue
 
         if key.value not in data:
@@ -114,6 +127,20 @@ def _validate_indexer_data(
 
             filtered_data[key.value] = str(value)
 
+        elif key == ICF.SKIP_VIP:
+            if not isinstance(value, bool):
+                raise InvalidKeyValue(key.value, value)
+            filtered_data[key.value] = value
+
+        elif key == ICF.MIN_SEARCH_INTERVAL:
+            if (
+                not isinstance(value, int)
+                or isinstance(value, bool)
+                or not 0 <= value <= MAX_SEARCH_INTERVAL
+            ):
+                raise InvalidKeyValue(key.value, value)
+            filtered_data[key.value] = value
+
         else:
             assert_never(key)
 
@@ -150,6 +177,11 @@ class BaseIndexerClient(IndexerClient):
         if data["categories"] is not None:
             self._categories = CommaList(data["categories"])
 
+        self._skip_vip: Union[bool, None] = data["skip_vip"]
+        self._min_search_interval: Union[int, None] = data[
+            "min_search_interval"
+        ]
+
         return
 
     def __init__(self, indexer_id: int) -> None:
@@ -159,7 +191,8 @@ class BaseIndexerClient(IndexerClient):
                 enabled,
                 title, url,
                 gc_service_preference, gc_avoid_large_downloads,
-                api_path, api_key, categories
+                api_path, api_key, categories,
+                skip_vip, min_search_interval
             FROM indexer_clients
             WHERE id = ?
             LIMIT 1;
@@ -183,11 +216,13 @@ class BaseIndexerClient(IndexerClient):
             'gc_avoid_large_downloads': self._gc_avoid_large_downloads,
             'api_path': self._api_path,
             'api_key': self._api_key,
-            'categories': self._categories
+            'categories': self._categories,
+            'skip_vip': self._skip_vip,
+            'min_search_interval': self._min_search_interval
         }
 
     def update_indexer(self, data: Mapping[str, Any]) -> None:
-        LOGGER.info(f"Updating indexer {self._id}: {data}")
+        LOGGER.info(f"Updating indexer {self._id}")
         filtered_data = _validate_indexer_data(data, self.required_tokens)
 
         # Raises exception on fail
@@ -203,7 +238,9 @@ class BaseIndexerClient(IndexerClient):
                 gc_avoid_large_downloads = :gc_avoid_large_downloads,
                 api_path = :api_path,
                 api_key = :api_key,
-                categories = :categories
+                categories = :categories,
+                skip_vip = :skip_vip,
+                min_search_interval = :min_search_interval
             WHERE id = :id;
             """,
             {
@@ -446,7 +483,7 @@ class IndexerClients:
             **extra_fields
         }
         LOGGER.info(
-            f"Adding indexer: {download_type=}, {client_type=}, {data=}"
+            f"Adding indexer: {download_type=}, {client_type=}, {title=}"
         )
         filtered_data = _validate_indexer_data(
             data,
@@ -468,13 +505,15 @@ class IndexerClients:
                 download_type, client_type,
                 title, url,
                 gc_service_preference, gc_avoid_large_downloads,
-                api_path, api_key, categories
+                api_path, api_key, categories,
+                skip_vip, min_search_interval
             ) VALUES (
                 :enabled,
                 :download_type, :client_type,
                 :title, :url,
                 :gc_service_preference, :gc_avoid_large_downloads,
-                :api_path, :api_key, :categories
+                :api_path, :api_key, :categories,
+                :skip_vip, :min_search_interval
             );
             """,
             filtered_data

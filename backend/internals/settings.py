@@ -123,6 +123,7 @@ class PublicSettingsValues:
     failing_download_timeout: int = 0
     seeding_handling: SeedingHandling = SeedingHandling.COPY
     delete_completed_downloads: bool = True
+    keep_torrents_seeding: bool = True
 
     date_type: DateType = DateType.COVER_DATE
     auto_export_metadata: bool = False

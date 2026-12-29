@@ -16,6 +16,8 @@ from backend.implementations.indexer_client_manager import IndexerClients
 from backend.implementations.matching import check_search_result_match
 from backend.implementations.query_builder_manager import QueryBuilders
 from backend.implementations.search_action_planner import SearchActionPlanner
+from backend.implementations.torrent_releases import (
+    get_publisher_pack_reason, get_series_pack_reason)
 from backend.implementations.volumes import Volume
 
 
@@ -23,6 +25,7 @@ class IndexerTeam(TypedDict):
     indexer: IndexerClient
     query_builder: QueryBuilder
     search_action_planner: SearchActionPlanner
+    query_count: int
 
 
 class SearchCoordinator:
@@ -35,13 +38,19 @@ class SearchCoordinator:
     def __init__(
         self,
         volume_id: int,
-        wanted_issues: List[int]
+        wanted_issues: List[int],
+        manual: bool = False
     ) -> None:
         """Initalise the coordinator.
 
         Args:
             volume_id (int): The ID of the volume to search for.
             wanted_issues (List[int]): The IDs of the issues to search for.
+            manual (bool, optional): Whether the user chooses from the results.
+                If so, packs that possibly contain what is wanted are also
+                searched for. If not, results that shouldn't be chosen
+                automatically are left out.
+                Defaults to False.
         """
         volume = Volume(volume_id, check_existence=False)
         self.volume_data = volume.get_data()
@@ -51,6 +60,7 @@ class SearchCoordinator:
             for i in self.issue_data
         }
 
+        self.manual = manual
         self.wanted_issues = wanted_issues
         self.found_results: List[MatchedSearchResultData] = []
         self.found_links: Set[str] = set()
@@ -70,9 +80,115 @@ class SearchCoordinator:
                     self.volume_data,
                     self.issue_data,
                     wanted_issues
-                )
+                ),
+                "query_count": 0
             })
 
+        return
+
+    def _get_result_key(self, result: SearchResultData) -> str:
+        """Get what identifies a search result. The download link can be
+        different every time for the same release.
+
+        Args:
+            result (SearchResultData): The search result.
+
+        Returns:
+            str: The identification.
+        """
+        identifier = result.get("identifier")
+        if identifier:
+            return f"{result['indexer_id']}|{identifier}"
+        return result["link"]
+
+    def _add_pack_candidate(
+        self,
+        result: MatchedSearchResultData,
+        calculated_issue_number: Union[float, None],
+        pack_years: Tuple[Union[int, None], Union[int, None]]
+    ) -> MatchedSearchResultData:
+        """Mark a result that isn't a match as a pack candidate, if it's
+        possibly a pack that contains what is wanted.
+
+        Args:
+            result (MatchedSearchResultData): The search result.
+            calculated_issue_number (Union[float, None]): The number of the
+                wanted issue, if searching for one.
+            pack_years (Tuple[Union[int, None], Union[int, None]]): The first
+                and last year of what is wanted.
+
+        Returns:
+            MatchedSearchResultData: The search result.
+        """
+        if (
+            result["match"]
+            or "blocklist" in (result["match_issue"] or "")
+            # Only the contents of torrents can be checked before downloading,
+            # and only torrent indexers supply an identifier
+            or "identifier" not in result
+        ):
+            return result
+
+        title = result["display_title"]
+        reason = get_series_pack_reason(
+            title, result,
+            self.volume_data, self.issue_data,
+            calculated_issue_number
+        ) or get_publisher_pack_reason(title, self.volume_data, pack_years)
+        if reason:
+            result["pack_candidate"] = True
+            result["match_issue"] = reason
+
+        return result
+
+    async def _search_packs(
+        self,
+        teams: List[IndexerTeam],
+        calculated_issue_number: Union[float, None],
+        pack_years: Tuple[Union[int, None], Union[int, None]]
+    ) -> None:
+        """Do one extra query per indexer for packs that are not named after
+        the volume. Only adds the results that are possibly a pack.
+
+        Args:
+            teams (List[IndexerTeam]): The indexers to search on.
+            calculated_issue_number (Union[float, None]): The number of the
+                wanted issue, if searching for one.
+            pack_years (Tuple[Union[int, None], Union[int, None]]): The first
+                and last year of what is wanted.
+        """
+        searches = []
+        for team in teams:
+            query = team["query_builder"].pack_query(
+                self.volume_data.publisher, pack_years[0]
+            )
+            if query is not None:
+                searches.append(team["indexer"].search({
+                    "query": query,
+                    "page": 1,
+                    "total_available_variations": 1
+                }))
+
+        for query_result in await gather(*searches):
+            for indexer_result in query_result.results:
+                key = self._get_result_key(indexer_result)
+                if key in self.found_links:
+                    continue
+
+                result = self._add_pack_candidate(
+                    {
+                        **indexer_result,
+                        **check_search_result_match(
+                            indexer_result, self.volume_data, self.issue_data,
+                            self.number_to_year, calculated_issue_number
+                        )
+                    },
+                    calculated_issue_number,
+                    pack_years
+                )
+                if result["match"] or result.get("pack_candidate"):
+                    self.found_links.add(key)
+                    self.found_results.append(result)
         return
 
     def _rank_search_result(
@@ -105,6 +221,9 @@ class SearchCoordinator:
 
         # Prefer matches (False == 0 == higher rank)
         rating.append(not result['match'])
+
+        # After that, packs that could have it
+        rating.append(not result.get('pack_candidate', False))
 
         # The more words in the search term that are present in
         # the search results' title, the higher ranked it gets
@@ -202,7 +321,12 @@ class SearchCoordinator:
 
         # Remove indexers that should stop
         for idx, (action, _) in reversed(list(enumerate(actions))):
-            if action == SearchAction.STOP:
+            max_queries = self.indexers[idx]["query_builder"].max_queries
+            if (
+                action == SearchAction.STOP
+                or max_queries is not None
+                and self.indexers[idx]["query_count"] >= max_queries
+            ):
                 del actions[idx]
                 await self.indexers[idx]["indexer"].shutdown()
                 del self.indexers[idx]
@@ -211,6 +335,9 @@ class SearchCoordinator:
             team["query_builder"].next_query(action, query_keys)
             for (action, query_keys), team in zip(actions, self.indexers)
         ]
+
+        for team in self.indexers:
+            team["query_count"] += 1
 
         result = await gather(*(
             team["indexer"].search(query)
@@ -236,6 +363,15 @@ class SearchCoordinator:
             calculated_issue_number = issue_data.calculated_issue_number
             issue_year = extract_year_from_date(issue_data.date)
 
+        # Years that a pack should cover
+        issue_years = [y for y in self.number_to_year.values() if y is not None]
+        pack_years = (
+            issue_year or self.volume_data.year or min(
+                issue_years, default=None),
+            issue_year or max(issue_years, default=self.volume_data.year)
+        )
+        all_teams = list(self.indexers)
+
         while self.indexers and self.wanted_issues:
             all_results = await self._run_iteration()
 
@@ -254,12 +390,19 @@ class SearchCoordinator:
                 )
 
                 for indexer_result in indexer_results.results:
+                    if (
+                        not self.manual
+                        and indexer_result.get("auto_ignore", False)
+                    ):
+                        continue
+
                     indexer_result = refine_special_version(
                         self.volume_data,
                         indexer_result
                     )
 
-                    is_duplicate = indexer_result["link"] in self.found_links
+                    result_key = self._get_result_key(indexer_result)
+                    is_duplicate = result_key in self.found_links
 
                     match_result = check_search_result_match(
                         indexer_result, self.volume_data, self.issue_data,
@@ -297,18 +440,28 @@ class SearchCoordinator:
                                 stats.new_match_count += 1
 
                     if not is_duplicate:
-                        self.found_links.add(indexer_result['link'])
-                        self.found_results.append({
+                        self.found_links.add(result_key)
+                        result: MatchedSearchResultData = {
                             **indexer_result,
                             **match_result
-                        })
+                        }
+                        if self.manual:
+                            result = self._add_pack_candidate(
+                                result, calculated_issue_number, pack_years
+                            )
+                        self.found_results.append(result)
 
                 LOGGER.debug(f"Search stats: {stats}")
                 team["search_action_planner"].process_stats(stats)
 
+        if self.manual:
+            await self._search_packs(
+                all_teams, calculated_issue_number, pack_years
+            )
+
         await gather(*(
             indexer['indexer'].shutdown()
-            for indexer in self.indexers
+            for indexer in (all_teams if self.manual else self.indexers)
         ))
 
         self.found_results.sort(key=lambda r: self._rank_search_result(
@@ -351,9 +504,12 @@ def manual_search(
         f'#{issue_number}' if issue_number else ''
     )
 
-    coordinator = SearchCoordinator(volume_id, wanted_issues)
+    coordinator = SearchCoordinator(volume_id, wanted_issues, manual=True)
     results = run(coordinator.search())
-    LOGGER.debug('Manual search results: %s', results)
+    LOGGER.debug(
+        'Manual search results: %s',
+        [r["display_title"] for r in results]
+    )
     return results
 
 
@@ -480,7 +636,7 @@ def auto_search(
     search_results = [
         r
         for r in run(coordinator.search())
-        if r["match"]
+        if r["match"] and not r.get("auto_ignore", False)
     ]
 
     if issue_id is not None or volume_data.special_version not in (
@@ -489,7 +645,10 @@ def auto_search(
     ):
         # We're searching for one "item", so just grab first search result.
         result = search_results[:1] if search_results else []
-        LOGGER.debug('Auto search results: %s', result)
+        LOGGER.debug(
+            'Auto search results: %s',
+            [r["display_title"] for r in result]
+        )
         return result
 
     # We're searching for a volume, so we might download multiple search results.
@@ -500,5 +659,8 @@ def auto_search(
         volume_issues
     )
 
-    LOGGER.debug('Auto search results: %s', chosen_downloads)
+    LOGGER.debug(
+        'Auto search results: %s',
+        [r["display_title"] for r in chosen_downloads]
+    )
     return chosen_downloads

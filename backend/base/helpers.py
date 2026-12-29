@@ -1098,6 +1098,52 @@ class DateFormatter:
             return self.date
 
 
+secret_path_part_regex = compile(r'(?<=/)[A-Za-z0-9_\-=+%]{20,}(?=/|$)')
+
+
+def redact_url(url: Union[str, None]) -> str:
+    """Remove everything from a URL that could be a secret, like API keys,
+    passkeys and credentials, so that it can be logged.
+
+    ```
+    >>> redact_url("http://user:pass@example.com/dl?apikey=abc&file=x")
+    'http://example.com/dl?<REDACTED>'
+    >>> redact_url("magnet:?xt=urn:btih:abc&tr=http://example.com/passkey")
+    'magnet:?xt=urn:btih:abc&<REDACTED>'
+    ```
+
+    Args:
+        url (Union[str, None]): The URL or magnet link.
+
+    Returns:
+        str: The URL that is safe to log.
+    """
+    if not url:
+        return ''
+
+    if url.lower().startswith('magnet:'):
+        topic = next(
+            (
+                p for p in url.partition('?')[2].split('&')
+                if p.lower().startswith('xt=')
+            ),
+            None
+        )
+        return 'magnet:?' + (f'{topic}&' if topic else '') + '<REDACTED>'
+
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return '<REDACTED>'
+
+    result = secret_path_part_regex.sub('<REDACTED>', parts.path)
+    if parts.netloc:
+        result = f"{parts.scheme}://{parts.netloc.split('@')[-1]}{result}"
+    if parts.query or parts.fragment:
+        result += '?<REDACTED>'
+    return result
+
+
 # region Requests
 @lru_cache(1)
 def _running_urllib3_v2_and_above() -> bool:
