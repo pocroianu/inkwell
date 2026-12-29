@@ -6,6 +6,7 @@ function fillSettings(api_key) {
 		document.querySelector('#download-timeout-input').value = ((json.result.failing_download_timeout || 0) / 60) || '';
 		document.querySelector('#seeding-handling-input').value = json.result.seeding_handling;
 		document.querySelector('#delete-downloads-input').checked = json.result.delete_completed_downloads;
+		document.querySelector('#keep-seeding-input').checked = json.result.keep_torrents_seeding;
 	});
 };
 
@@ -17,7 +18,8 @@ function saveSettings(api_key) {
 		'concurrent_direct_downloads': parseInt(document.querySelector('#concurrent-direct-downloads-input').value),
 		'failing_download_timeout': parseInt(document.querySelector('#download-timeout-input').value || 0) * 60,
 		'seeding_handling': document.querySelector('#seeding-handling-input').value,
-		'delete_completed_downloads': document.querySelector('#delete-downloads-input').checked
+		'delete_completed_downloads': document.querySelector('#delete-downloads-input').checked,
+		'keep_torrents_seeding': document.querySelector('#keep-seeding-input').checked
 	};
 	sendAPI('PUT', '/settings', api_key, {}, data)
 	.then(response => 
@@ -47,6 +49,12 @@ function emptyFolder(api_key) {
 	sendAPI('DELETE', '/activity/folder', api_key)
 	.then(response => {
 		document.querySelector('#empty-download-folder').innerText = 'Done';
+	})
+	.catch(e => {
+		// Not certain which files belong to torrents, so nothing is deleted
+		const button = document.querySelector('#empty-download-folder');
+		button.innerText = 'Failed';
+		button.title = 'Torrent client is not working';
 	});
 };
 

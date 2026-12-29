@@ -53,6 +53,9 @@ const enqueueFailureReasonMap = {
 
     link_broken: "Download link broken",
     link_rate_limited: "Download link rate limited",
+	link_access_denied: "The indexer refused the download (e.g. release is only for VIP users). Don't keep trying, as that could hurt your account.",
+	pack_no_matching_files: "The pack doesn't contain a file that matches a wanted issue",
+	pack_not_inspectable: "Can't check whether the pack contains a wanted issue. Use force download to download it anyway.",
 	no_download_client_available: "No download client available"
 }
 
@@ -384,6 +387,15 @@ function showManualSearch(api_key, issue_id=null) {
 			title.href = result.web_link;
 			title.innerText = result.display_title;
 
+			if (result.pack_candidate)
+				addResultFlag(title.parentElement, 'Pack?', result.match_issue);
+			if (result.vip)
+				addResultFlag(
+					title.parentElement,
+					'VIP',
+					'Can only be downloaded by VIP users of the indexer'
+				);
+
 			entry.querySelector('.source-column').innerText = result.indexer_title;
 			
 			entry.querySelector('.size-column').innerText = convertSize(result.size, 1);
@@ -416,7 +428,7 @@ function showManualSearch(api_key, issue_id=null) {
 				// Show blocklist button
 				blocklist_button.onclick =
 					e => blockManualSearch(
-                        result.link, result.display_title,
+                        result.identifier ?? result.link, result.display_title,
                         volume_id, issue_id,
 						blocklist_button,
 						match,
@@ -429,6 +441,14 @@ function showManualSearch(api_key, issue_id=null) {
 
 		hide([message], [table]);
 	});
+};
+
+function addResultFlag(container, text, description) {
+	const flag = document.createElement('span');
+	flag.classList.add('result-flag');
+	flag.innerText = text;
+	flag.title = description;
+	container.appendChild(flag);
 };
 
 function addManualSearch(link, web_link, indexer_id, title, force, button, api_key, issue_id=null) {

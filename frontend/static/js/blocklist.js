@@ -37,7 +37,9 @@ function fillList(api_key) {
             } else {
                 // Download link blocked
                 if (obj.web_title !== null) {
-                    link.innerText = `${obj.web_title} - ${obj.web_sub_title}`;
+                    link.innerText = obj.web_title;
+                    if (obj.web_sub_title !== null)
+                        link.innerText += ` - ${obj.web_sub_title}`;
                     if (obj.download_service !== null)
                         link.innerText += ` - ${obj.download_service}`;
                 } else
