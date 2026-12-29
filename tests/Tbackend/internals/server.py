@@ -2,6 +2,7 @@
 
 from base64 import urlsafe_b64encode
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from hashlib import pbkdf2_hmac
 from http.client import HTTPConnection
 from io import BytesIO
@@ -489,7 +490,10 @@ class LiveServerTests(AppTestCase):
 
     def request(self, method: str, path: str, **kwargs) -> Tuple[int, str]:
         connection = self.connect()
-        connection.request(method, Constants.API_PREFIX + path, **kwargs)
+        with suppress(ConnectionError):
+            # A refusal closes the connection, even if still being sent to.
+            # The response is available nonetheless.
+            connection.request(method, Constants.API_PREFIX + path, **kwargs)
         response = connection.getresponse()
         return response.status, response.read().decode()
 
@@ -548,13 +552,11 @@ class LiveServerTests(AppTestCase):
             )[0], status)
 
     def test_large_chunked_body_is_refused(self):
-        connection = self.connect()
-        connection.request(
-            'POST', f'{Constants.API_PREFIX}/settings',
+        self.assertEqual(self.request(
+            'POST', '/settings',
             body=iter([b' ' * 40_000] * 2), encode_chunked=True,
             headers={'Transfer-Encoding': 'chunked'}
-        )
-        self.assertEqual(connection.getresponse().status, 413)
+        )[0], 413)
 
 
 class DatabaseTests(AppTestCase):

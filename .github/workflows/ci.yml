@@ -35,6 +35,47 @@ jobs:
       - run: bandit -q -r backend frontend Inkwell.py -ll
       - run: pip-audit --require-hashes --disable-pip -r requirements.lock
 
+  qbittorrent:
+    # The unit tests use a fake one
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - run: sudo apt-get update && sudo apt-get install -y libarchive-tools
+      - run: pip install --require-hashes -r requirements.lock
+      - name: Start qBittorrent
+        run: |
+          mkdir -p qb/config/qBittorrent qb/downloads
+          # Throwaway password for this container only
+          python - > qb/config/qBittorrent/qBittorrent.conf <<'EOF'
+          from base64 import b64encode
+          from hashlib import pbkdf2_hmac
+          salt = b'0123456789abcdef'
+          key = pbkdf2_hmac('sha512', b'inkwell', salt, 100_000)
+          value = f'{b64encode(salt).decode()}:{b64encode(key).decode()}'
+          print('[Preferences]')
+          print('WebUI\\Username=admin')
+          print(f'WebUI\\Password_PBKDF2="@ByteArray({value})"')
+          EOF
+          docker run -d --name qbittorrent -p 127.0.0.1:8080:8080 \
+            -e PUID="$(id -u)" -e PGID="$(id -g)" -e WEBUI_PORT=8080 \
+            -v "$PWD/qb/config:/config" -v "$PWD/qb/downloads:/downloads" \
+            lscr.io/linuxserver/qbittorrent:5.3.1_v2.1.3-ls491@sha256:bed7ec2b4268d7a904c864440a78c18ecc53e6b7e054413e9d1c99afb8c7f163
+          for _ in $(seq 60); do
+            curl -s -o /dev/null http://127.0.0.1:8080/ && ok=1 && break; sleep 1
+          done
+          test "$ok" = 1 || { docker logs qbittorrent; exit 1; }
+      - name: Test
+        env:
+          INKWELL_TEST_QBITTORRENT: http://127.0.0.1:8080
+          INKWELL_TEST_QBITTORRENT_FOLDER: ${{ github.workspace }}/qb/downloads
+        run: python -m unittest -v tests.Tbackend.real_qbittorrent
+
   codeql:
     runs-on: ubuntu-24.04
     timeout-minutes: 20

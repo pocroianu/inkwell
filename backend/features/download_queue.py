@@ -8,7 +8,7 @@ from re import compile
 from sqlite3 import OperationalError
 from threading import Lock
 from time import sleep
-from typing import (TYPE_CHECKING, Any, Dict, Iterable, List, Set, Tuple,
+from typing import (TYPE_CHECKING, Any, Dict, Iterable, List, Tuple,
                     Union, cast)
 
 from typing_extensions import assert_never
