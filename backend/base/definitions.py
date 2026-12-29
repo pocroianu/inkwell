@@ -145,6 +145,15 @@ class Constants:
     the event
     """
 
+    MAX_POOL_PROCESSES = 3
+    "The maximum amount of processes to convert files, export metadata, etc."
+
+    MEMORY_PER_POOL_PROCESS = 160 * 1024 ** 2 # bytes
+    """
+    The part of the memory limit of the container that there should be for every
+    process in a pool, which leaves enough for the main process
+    """
+
     ARCHIVE_TOOL = "bsdtar"
     "The executable that reads RAR archives. Part of libarchive."
 

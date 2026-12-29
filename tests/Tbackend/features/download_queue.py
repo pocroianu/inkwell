@@ -339,7 +339,13 @@ class keeping_torrents_seeding(QueueTestCase):
             'content_path': '/remote', 'save_path': '/remote/'
         })
         client = ExternalClients.get_all_torrent_clients()[0]
-        self.assertEqual(client.get_storage_paths(), [None])
+        for key in ('save_path', 'download_path'):
+            self.client.torrents[self.infohash].update({
+                'save_path': '/elsewhere', key: '/remote/'
+            })
+            torrent = client.get_all_torrents()[self.infohash]
+            self.assertIsNone(torrent['storage'])
+            self.assertEqual(torrent['folder'], '/remote/')
 
     def test_torrent_inside_volume_folder(self):
         """Importing would first delete the 'old' file: the torrent itself."""

@@ -1,18 +1,21 @@
 # -*- coding: utf-8 -*-
 
 from io import BytesIO
-from os import link, makedirs, stat
-from os.path import exists, join
+from os import link, listdir, makedirs, rename, stat
+from os.path import basename, exists, join, relpath
+from threading import Event, Thread
+from time import monotonic
 from unittest.mock import patch
 from zipfile import ZipFile
 
-from backend.base.custom_exceptions import FileUsedByTorrent
+from backend.base.custom_exceptions import ClientNotWorking, FileUsedByTorrent
 from backend.implementations.external_client_manager import ExternalClients
 from backend.implementations.file_matching import scan_files
+from backend.implementations.remote_mapping import RemoteMappings
 from backend.implementations.seeding import (get_protected_files,
                                              register_own_files)
 from backend.implementations.volumes import Volume, delete_issue_file
-from backend.internals.db import commit, get_db
+from backend.internals.db import close_db, commit, get_db
 
 from ..environment import EnvironmentTestCase
 from ..library_env import comic
@@ -64,7 +67,7 @@ class SeedingTestCase(EnvironmentTestCase):
         "Make that the client is asked again"
         from backend.implementations import seeding
         for client in ExternalClients.get_all_torrent_clients():
-            seeding._client_files[client].update_after = 0.0
+            seeding._get_state(client).update_after = 0.0
 
     def file_id(self, filepath: str) -> int:
         return get_db().execute(
@@ -144,6 +147,215 @@ class ProtectedFilesTests(SeedingTestCase):
         client.close()
         link(self.seeding, join(self.folder, 'link.zip'))
         self.assertEqual(self.protected(), {self.seeding})
+
+
+class SharedFolderTests(SeedingTestCase):
+    """
+    Torrents without their own folder. The client only tells the folder that
+    they share with others, unless it's asked for the files.
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.client = self.add_qbittorrent()
+        self.linked = self.add_file('Example Comics 003 (1939).zip')
+        link(self.linked, join(self.folder, 'link.zip'))
+        self.all = (self.seeding, self.normal, self.linked)
+
+    def protected(self):
+        return set(get_protected_files(self.all))
+
+    def put(self, folder: str, *files: str, infohash: str = 'a' * 40) -> None:
+        self.client.put_folderless(infohash, folder, list(files))
+        return
+
+    def test_seeding_from_volume_folder(self):
+        from backend.implementations.naming import mass_rename
+        self.put(self.volume_folder, basename(self.seeding), 'missing.zip')
+        self.assertEqual(self.protected(), {self.seeding})
+        self.assertEqual(
+            set(get_protected_files((self.volume_folder,))),
+            {self.volume_folder}
+        )
+
+        with self.assertRaises(FileUsedByTorrent):
+            delete_issue_file(self.file_id(self.seeding))
+        get_db().execute("UPDATE volumes SET title = 'Other Name';")
+        mass_rename(1)
+        self.assertTrue(exists(self.seeding))
+        self.assertFalse(exists(self.normal))
+
+    def test_seeding_from_root_folder(self):
+        name = relpath(self.seeding, join(self.folder, 'library'))
+        self.put(join(self.folder, 'library') + '/', name)
+        self.assertEqual(self.protected(), {self.seeding})
+
+    def test_remote_mapping(self):
+        RemoteMappings.add(1, '/data', self.folder)
+        self.put('/data/library', 'Example Comics/' + basename(self.seeding))
+        self.assertEqual(self.protected(), {self.seeding})
+
+    def test_missing_remote_mapping(self):
+        self.put('/data/Example Comics', basename(self.seeding))
+        self.assertEqual(self.protected(), {self.seeding})
+
+    def test_unrelated_torrents(self):
+        "They never get in the way, and the files are asked once at most"
+        movies = join(self.folder, 'movies')
+        makedirs(movies)
+        for i in range(300):
+            infohash = f'{i:040}'
+            if i % 3 == 0:
+                # Not visible to us, and the client refuses to tell the files
+                self.client.put_folderless(infohash, '/data/movies', None)
+            elif i % 3 == 1:
+                self.put('/data/series', f'{i}.mkv', infohash=infohash)
+            else:
+                self.put(movies, f'{i}.mkv', infohash=infohash)
+        self.assertEqual(self.protected(), set())
+        first = self.client.files_requests
+        self.assertEqual(len(first), 200)
+
+        self.put(movies, 'new.mkv')
+        self.expire()
+        self.assertEqual(self.protected(), set())
+        again = self.client.files_requests[len(first):]
+        self.assertEqual(len(again), 100)
+        self.assertTrue(all(int(infohash) % 3 == 0 for infohash in again))
+
+    def test_files_not_known(self):
+        "Only the folder of that torrent is affected"
+        self.client.put_folderless('a' * 40, self.volume_folder, None)
+        self.assertEqual(self.protected(), set(self.all))
+        register_own_files((self.normal,))
+        self.assertEqual(self.protected(), {self.seeding, self.linked})
+
+        self.client.put_folderless('a' * 40, self.download_folder, None)
+        self.expire()
+        self.assertEqual(self.protected(), set())
+
+        # Gone between the two requests
+        self.client.torrents.clear()
+        client = ExternalClients.get_all_torrent_clients()[0]
+        self.assertEqual(list(client.list_files(['a' * 40])), [])
+
+    def test_renamed_in_client(self):
+        self.put(self.volume_folder, basename(self.seeding))
+        for _ in range(3):
+            self.expire()
+            self.assertEqual(self.protected(), {self.seeding})
+        self.assertEqual(len(self.client.files_requests), 1)
+
+        renamed = join(self.volume_folder, 'Renamed 001.zip')
+        rename(self.seeding, renamed)
+        self.put(self.volume_folder, basename(renamed))
+        self.expire()
+        self.assertEqual(
+            set(get_protected_files((renamed, *self.all))), {renamed}
+        )
+
+    def test_too_many_torrents(self):
+        "The ones that could be in the library go first, the rest comes later"
+        for i in range(3):
+            self.put('/data/movies', f'{i}.mkv', infohash=f'{i:040}')
+        self.put(self.volume_folder, basename(self.seeding))
+        with patch(
+            'backend.implementations.seeding.MAX_FILES_TIME', -1.0
+        ):
+            for count in range(1, 6):
+                self.assertEqual(self.protected(), {self.seeding})
+                self.assertEqual(
+                    len(self.client.files_requests), min(count, 4)
+                )
+                self.expire()
+
+    def test_emptying_download_folder(self):
+        from backend.features.download_queue import DownloadHandler
+        ghost = join(self.download_folder, '.inkwell-download-' + 'a' * 32)
+        used = join(self.download_folder, '.inkwell-download-' + 'b' * 32)
+        for folder in (ghost, used):
+            makedirs(folder)
+        self.client.put_folderless('b' * 40, '/data/movies', None)
+        self.put(self.download_folder, 'x.cbz', basename(used) + '/y.cbz')
+        self.assertEqual(
+            DownloadHandler().empty_download_folder(), [basename(used)]
+        )
+        self.assertEqual(listdir(self.download_folder), [basename(used)])
+
+        makedirs(ghost)
+        self.client.put_folderless('b' * 40, self.download_folder, None)
+        with self.assertRaises(ClientNotWorking):
+            DownloadHandler().empty_download_folder()
+        self.assertTrue(exists(ghost))
+
+
+class NotRespondingTests(SeedingTestCase):
+    "The user is waiting for the answer"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.client = self.add_client(self.seeding)
+        self.responds = Event()
+        self.asked = Event()
+        self.addCleanup(self.responds.set)
+        self.real_respond = self.client.respond
+
+    def protected(self):
+        return set(get_protected_files((self.seeding, self.normal)))
+
+    def hang(self) -> None:
+        def respond(*args):
+            self.asked.set()
+            self.responds.wait(10)
+            return self.real_respond(*args)
+        self.client.respond = respond # type: ignore
+        return
+
+    def test_one_quick_attempt(self):
+        self.hang()
+        with patch('backend.implementations.seeding.REQUEST_TIMEOUT', 0.2):
+            start = monotonic()
+            self.assertEqual(self.protected(), {self.seeding, self.normal})
+            # Not tried again for every file
+            self.protected()
+        self.assertLess(monotonic() - start, 2.0)
+        self.assertEqual(len(self.client.requests), 1)
+
+    def test_error_is_not_retried(self):
+        self.client.respond = lambda *_: (503, {}, b'') # type: ignore
+        self.protected()
+        self.assertEqual(len(self.client.requests), 1)
+
+    def test_other_requests_are_still_retried(self):
+        self.client.respond = lambda *_: (503, {}, b'') # type: ignore
+        self.protected()
+        with self.assertRaises(ClientNotWorking):
+            ExternalClients.get_all_torrent_clients()[0].get_all_torrents()
+        self.assertGreater(len(self.client.requests), 3)
+
+    def test_last_answer_while_asking(self):
+        "Others don't have to wait for the thread that is asking"
+        self.assertEqual(self.protected(), {self.seeding})
+        self.hang()
+        self.expire()
+        results = []
+
+        def check() -> None:
+            with self.app.app_context():
+                results.append(self.protected())
+                close_db()
+
+        thread = Thread(target=check)
+        thread.start()
+        self.assertTrue(self.asked.wait(5))
+        start = monotonic()
+        self.assertEqual(self.protected(), {self.seeding})
+        self.assertLess(monotonic() - start, 1.0)
+        self.assertEqual(results, [])
+
+        self.responds.set()
+        thread.join(10)
+        self.assertEqual(results, [{self.seeding}])
 
 
 class ActionTests(SeedingTestCase):

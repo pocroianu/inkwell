@@ -45,7 +45,7 @@ from backend.implementations.download_prepper_manager import DownloadPreppers
 from backend.implementations.external_client_manager import (
     BaseTorrentClient, ExternalClients)
 from backend.implementations.indexer_client_manager import IndexerClients
-from backend.implementations.remote_mapping import RemoteMappings
+from backend.implementations.seeding import get_own_folders_in_torrents
 from backend.implementations.volumes import Issue, Volume
 from backend.internals.db import commit, get_db, iter_commit
 from backend.internals.server import (AddedToQueueEvent, QueueStatusEvent,
@@ -1169,38 +1169,6 @@ class DownloadHandler(metaclass=Singleton):
 
         return
 
-    @staticmethod
-    def __get_torrent_path_parts() -> Set[str]:
-        """Get the names of all files and folders that belong to the torrents in
-        the clients. Compare names instead of paths, so that nothing is mistaken
-        for an unused file when a remote mapping is missing.
-
-        Raises:
-            ClientNotWorking: Can't find out what all the names are.
-            CredentialInvalid: Credentials of a client are invalid.
-
-        Returns:
-            Set[str]: The names.
-        """
-        result: Set[str] = set()
-        for client in ExternalClients.get_all_torrent_clients():
-            for path in client.get_storage_paths():
-                if path is None:
-                    LOGGER.error(
-                        "Client %s has a torrent with an unknown location",
-                        client.title
-                    )
-                    raise ClientNotWorking(
-                        BrokenClientReason.FAILED_PROCESSING_RESPONSE
-                    )
-
-                local_path = RemoteMappings.remote_to_local(client.id, path)
-                for p in (path, local_path):
-                    result.update(p.replace('\\', '/').split('/'))
-
-        result.discard('')
-        return result
-
     def empty_download_folder(self) -> List[str]:
         """
         Empty the download folder of files that aren't being downloaded.
@@ -1221,7 +1189,7 @@ class DownloadHandler(metaclass=Singleton):
         LOGGER.info('Emptying the download folder')
         folder = self.settings.sv.download_folder
 
-        torrent_names = self.__get_torrent_path_parts()
+        torrent_names = get_own_folders_in_torrents()
 
         # List the folder before checking what is used. What is made after that,
         # is then not in the list.
