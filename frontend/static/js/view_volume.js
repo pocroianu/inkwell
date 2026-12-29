@@ -57,6 +57,7 @@ const enqueueFailureReasonMap = {
 	link_access_denied: "The indexer refused the download (e.g. release is only for VIP users). Don't keep trying, as that could hurt your account.",
 	pack_no_matching_files: "The pack doesn't contain a file that matches a wanted issue",
 	pack_not_inspectable: "Can't check whether the pack contains a wanted issue. Use force download to download it anyway.",
+	magnet_not_public: "The indexer only gives a magnet link and doesn't say that the torrent is public. Downloading it could leak a private torrent to public peers. If you restarted Inkwell since searching, then search again.",
 	no_download_client_available: "No download client available"
 }
 

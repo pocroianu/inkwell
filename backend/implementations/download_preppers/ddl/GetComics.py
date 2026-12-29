@@ -441,6 +441,9 @@ async def _purify_link(
     ):
         # Link is to torrent file
         info = get_torrent_info(await r.read())
+        if info.get(b"private") == 1:
+            # The magnet link would have public trackers
+            raise DownloadLinkBroken(link)
         name = info[b"name"]
         hash = sha1(bencode(info), usedforsecurity=False).hexdigest()
 

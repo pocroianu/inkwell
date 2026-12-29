@@ -1,4 +1,5 @@
 import unittest
+from time import perf_counter
 from typing import Dict
 
 from backend.base.file_extraction import extract_filename_data as ef
@@ -363,3 +364,24 @@ class extract_filename_data(unittest.TestCase):
         }
         self.run_cases(cases)
     # autopep8: on
+
+
+class unrealistic_input(unittest.TestCase):
+    "Titles come from the internet, so could be anything"
+
+    def test_time(self):
+        for input in (
+            '1' * 600, 'Series #' + '1' * 600, ('1' * 20 + ' ') * 100,
+            'issue 1 ' * 1000, '(1990) ' * 1000, '1' * 600 + '/a.cbz'
+        ):
+            with self.subTest(input=input[:20]):
+                start = perf_counter()
+                ef(input, assume_volume_number=False, fix_year=True)
+                self.assertLess(perf_counter() - start, 1.0)
+
+    def test_end_of_long_name(self):
+        """The extension is still recognised."""
+        result = ef('Series 001 (2000) ' + 'x' * 1000 + '.cbz')
+        self.assertEqual(result['series'], 'Series')
+        self.assertEqual(result['issue_number'], 1.0)
+        self.assertEqual(result, ef('Series 001 (2000).cbz'))

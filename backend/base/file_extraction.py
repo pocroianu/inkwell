@@ -58,6 +58,12 @@ cover_regex = compile(r'\b(?<!no[ \-_])(?<!hard[ \-_])(?<!\d[ \-_]covers)cover\b
 page_regex = compile(r'^(\d+(?:[a-f]|_\d+)?)$|\b(?i:page|pg)[\s\.\-_]?(\d+(?:[a-f]|_\d+)?)|n?\d+[_\-p](\d+(?:[a-f]|_\d+)?)')
 page_regex_2 = compile(r'(\d+)')
 revision_regex = compile(r'[1-3]\.\d')
+
+# The time that the regexes take grows quickly with the length of the string and
+# of the numbers in it. No actual file or folder name is longer than this.
+MAX_NAME_LENGTH = 255
+MAX_NAME_TAIL_LENGTH = 20
+long_number_regex = compile(r'(\d{20})\d+')
 # autopep8: on
 
 
@@ -226,6 +232,26 @@ def extract_volume_number(
     return result
 
 
+def _limit_filepath(filepath: str) -> str:
+    """Shorten the parts of a filepath that are unrealistically long, as the
+    string could come from anywhere and should not keep us busy for long.
+
+    Args:
+        filepath (str): The filepath.
+
+    Returns:
+        str: The filepath with shorter names and numbers. The end of names, like
+            the extension, is preserved.
+    """
+    return long_number_regex.sub(r'\1', '/'.join(
+        part
+        if len(part) <= MAX_NAME_LENGTH else
+        part[:MAX_NAME_LENGTH - MAX_NAME_TAIL_LENGTH]
+        + part[-MAX_NAME_TAIL_LENGTH:]
+        for part in filepath.split('/')
+    ))
+
+
 def _translate_filepath(filepath: str) -> str:
     """Sort of "translate" a filepath by replacing international terms for
     "issue" and "volume" with their English equivalent. E.g. "3巻" is
@@ -352,6 +378,7 @@ def extract_filename_data(
     Returns:
         FilenameData: The extracted data.
     """
+    filepath = _limit_filepath(filepath)
     LOGGER.debug(f'Extracting filename data: {filepath}')
     # These contain the parts extracted from the string,
     # pre-processed or post-processed

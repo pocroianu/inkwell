@@ -15,8 +15,9 @@ from backend.base.definitions import (BrokenClientReason, DownloadType,
                                       SearchQuery, SearchResultData)
 from backend.base.file_extraction import extract_filename_data
 from backend.base.helpers import AsyncSession, CommaList, Session
-from backend.implementations.indexer_client_manager import (BaseIndexerClient,
-                                                            IndexerClients)
+from backend.implementations.indexer_client_manager import (
+    BaseIndexerClient, IndexerClients, parse_feed_date, parse_feed_number,
+    process_quietly)
 
 PAGE_SIZE = 100
 
@@ -80,9 +81,8 @@ class NewznabIndexer(BaseIndexerClient):
             size = enclosure.attrib.get("length", "")
         if not size:
             size = item.findtext("size") or ""
-        if size.isdigit():
-            parsed_size = int(size)
-        else:
+        parsed_size = parse_feed_number(size)
+        if parsed_size is None:
             parsed_size = -1
 
         return {
@@ -140,7 +140,7 @@ class NewznabIndexer(BaseIndexerClient):
         result_count = 0
         for item in root.iter("item"):
             result_count += 1
-            processed_item = self.__process_item(item)
+            processed_item = process_quietly(self.__process_item, item)
             if processed_item is not None:
                 formatted_results.append(processed_item)
 
@@ -177,22 +177,12 @@ class NewznabIndexer(BaseIndexerClient):
 
         formatted_results: List[SearchResultData] = []
         for item in ElementTree.XML(response).iter("item"):
-            processed_item = self.__process_item(item)
+            processed_item = process_quietly(self.__process_item, item)
             if processed_item is None:
                 continue
 
-            date_el = item.find('pubDate')
-            if date_el is None:
-                continue
-            date = date_el.text or ''
-            if not date:
-                continue
-            parsed_date = (
-                datetime
-                .strptime(date, "%a, %d %b %Y %H:%M:%S %z")
-                .replace(tzinfo=None)
-            )
-            if last_check > parsed_date:
+            parsed_date = parse_feed_date(item.findtext('pubDate'))
+            if parsed_date is None or last_check > parsed_date:
                 continue
 
             formatted_results.append(processed_item)

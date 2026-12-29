@@ -4,9 +4,13 @@
 The manager of indexer clients and their base class
 """
 
+from datetime import datetime
+from email.utils import parsedate_to_datetime
 from importlib import import_module
 from os.path import basename, dirname, splitext
-from typing import Any, Dict, List, Mapping, Tuple, Type, TypeVar, Union, cast
+from typing import (Any, Callable, Dict, List, Mapping, Tuple, Type, TypeVar,
+                    Union, cast)
+from xml.etree.ElementTree import Element  # nosec B405 # only for typing
 
 from typing_extensions import assert_never
 
@@ -15,9 +19,11 @@ from backend.base.custom_exceptions import (AddingIndexerForbidden,
                                             ClientNotWorking,
                                             CredentialInvalid, IndexerNotFound,
                                             InvalidKeyValue, KeyNotFound)
-from backend.base.definitions import (ClientTestResult, DownloadType,
+from backend.base.definitions import (ClientTestResult, Constants,
+                                      DownloadType,
                                       GCDownloadService, IndexerClient,
-                                      IndexerClientData, IndexerClientField)
+                                      IndexerClientData, IndexerClientField,
+                                      SearchResultData)
 from backend.base.files import list_files
 from backend.base.helpers import CommaList, force_prefix, normalize_base_url
 from backend.base.logging import LOGGER
@@ -30,6 +36,9 @@ OPTIONAL_FIELDS: Dict[IndexerClientField, Any] = {
     ICF.MIN_SEARCH_INTERVAL: 0
 }
 "Fields that don't have to be given, and the value that is then used"
+
+MAX_FEED_DIGITS = 18
+"The maximum length of a number in a feed, such that it fits in the database"
 
 MAX_SEARCH_INTERVAL = 3600 # seconds
 "The maximum value of the minimum search interval"
@@ -147,6 +156,63 @@ def _validate_indexer_data(
     return filtered_data
 
 
+# region Reading Feeds
+def parse_feed_number(value: Union[str, None]) -> Union[int, None]:
+    """Get a number from the feed of an indexer.
+
+    Args:
+        value (Union[str, None]): The value in the feed.
+
+    Returns:
+        Union[int, None]: The number, or `None` if it's not a sensible one.
+    """
+    value = (value or '').strip()
+    if value.isascii() and value.isdigit() and len(value) <= MAX_FEED_DIGITS:
+        return int(value)
+    return None
+
+
+def parse_feed_date(value: Union[str, None]) -> Union[datetime, None]:
+    """Get a date from the feed of an indexer.
+
+    Args:
+        value (Union[str, None]): The value in the feed.
+
+    Returns:
+        Union[datetime, None]: The date without timezone, or `None` if the
+            format isn't recognised.
+    """
+    value = (value or '').strip()
+    for parser in (parsedate_to_datetime, datetime.fromisoformat):
+        try:
+            return parser(value).replace(tzinfo=None)
+        except (IndexError, OverflowError, TypeError, ValueError):
+            continue
+    return None
+
+
+def process_quietly(
+    processor: Callable[[Element], Union[SearchResultData, None]],
+    item: Element
+) -> Union[SearchResultData, None]:
+    """Process an item from the feed of an indexer. An item that can't be
+    processed is skipped, so that the others can still be used.
+
+    Args:
+        processor (Callable[[Element], Union[SearchResultData, None]]): The
+            function that processes the item.
+        item (Element): The item.
+
+    Returns:
+        Union[SearchResultData, None]: The result, if there is one.
+    """
+    try:
+        return processor(item)
+    except Exception:
+        LOGGER.exception("Skipping item of indexer that can't be processed: ")
+        return None
+
+
 # region Base Indexer Client
 class BaseIndexerClient(IndexerClient):
     @property
@@ -215,14 +281,33 @@ class BaseIndexerClient(IndexerClient):
             'gc_service_preference': self._gc_service_preference,
             'gc_avoid_large_downloads': self._gc_avoid_large_downloads,
             'api_path': self._api_path,
-            'api_key': self._api_key,
+            'api_key': (
+                Constants.CREDENTIAL_REPLACEMENT
+                if self._api_key else
+                self._api_key
+            ),
             'categories': self._categories,
             'skip_vip': self._skip_vip,
             'min_search_interval': self._min_search_interval
         }
 
+    def unmask_secrets(self, data: Mapping[str, Any]) -> Dict[str, Any]:
+        """Undo the masking of the API key, if it was not changed.
+
+        Args:
+            data (Mapping[str, Any]): The data, possibly with a masked API key.
+
+        Returns:
+            Dict[str, Any]: A copy of the data with the actual API key.
+        """
+        result = dict(data)
+        if result.get(ICF.API_KEY.value) == Constants.CREDENTIAL_REPLACEMENT:
+            result[ICF.API_KEY.value] = self._api_key
+        return result
+
     def update_indexer(self, data: Mapping[str, Any]) -> None:
         LOGGER.info(f"Updating indexer {self._id}")
+        data = self.unmask_secrets(data)
         filtered_data = _validate_indexer_data(data, self.required_tokens)
 
         # Raises exception on fail
@@ -354,6 +439,7 @@ class IndexerClients:
         download_type: DownloadType,
         client_type: str,
         url: str,
+        indexer_id: Union[int, None] = None,
         **extra_fields: Any
     ) -> ClientTestResult:
         """Test whether an indexer client is supported, working and available.
@@ -367,12 +453,17 @@ class IndexerClients:
 
             url (str): The url on which the indexer is available.
 
+            indexer_id (Union[int, None], optional): The ID of the indexer that
+                is being edited. Its stored API key is used for a masked one.
+                Defaults to None.
+
             extra_fields (kwargs, optional): Extra fields and their values,
                 possibly used by the indexer during testing.
 
         Raises:
             KeyNotFound: One of the required keys was not found.
             InvalidKeyValue: One of the parameters has an invalid argument.
+            IndexerNotFound: The ID does not link to any indexer.
 
         Returns:
             ClientTestResult: Whether the test was successful.
@@ -386,6 +477,11 @@ class IndexerClients:
             ClientClass = type_clients[client_type]
         except KeyError:
             raise InvalidKeyValue('client_type', client_type)
+
+        if indexer_id is not None:
+            extra_fields = cast(
+                BaseIndexerClient, cls.get_client(indexer_id)
+            ).unmask_secrets(extra_fields)
 
         filtered_data = _validate_indexer_data(
             {'url': url, **extra_fields},

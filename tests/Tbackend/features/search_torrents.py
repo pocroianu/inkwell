@@ -2,6 +2,8 @@
 
 import unittest
 from asyncio import gather, run
+from datetime import datetime, timezone
+from email.utils import format_datetime
 from threading import Thread
 from time import monotonic
 from typing import List, Tuple
@@ -10,15 +12,19 @@ from urllib.parse import parse_qs, urlsplit
 from xml.sax.saxutils import escape
 
 from backend.base.custom_exceptions import InvalidKeyValue
-from backend.base.definitions import SearchResultData
+from backend.base.definitions import DownloadType, SearchResultData
 from backend.features.search_full import auto_search, manual_search
 from backend.implementations.indexer_client_manager import IndexerClients
 from backend.implementations.indexer_throttle import (_IndexerThrottle,
                                                       indexer_throttle)
-from backend.implementations.torrent_file import get_magnet_infohash
+from backend.implementations.torrent_file import (get_magnet_infohash,
+                                                  public_links)
 from tests.Tbackend.environment import EnvironmentTestCase, FakeServer, Reply
 
 SIGNED_URL = 'http://indexer.example/10/download?apikey=k&link=a%2Bb%26c%3D&file=x%20y'
+
+
+MAGNET = 'magnet:?xt=urn:btih:' + 'a' * 40
 
 
 def build_item(
@@ -26,15 +32,18 @@ def build_item(
     number: int = 1,
     enclosure: str = SIGNED_URL,
     extra: str = '',
-    comments: bool = True
+    comments: bool = True,
+    size: str = '10',
+    date: str = 'Tue, 01 Dec 2026 10:00:00 +0000'
 ) -> str:
     return f"""<item>
         <title>{escape(title)}</title>
         <guid>http://tracker.example/t/{number}</guid>
         {f'<comments>http://tracker.example/t/{number}</comments>'
             if comments else ''}
-        <size>10</size>
-        {f'<enclosure url="{escape(enclosure)}" length="10" />'
+        <size>{size}</size>
+        <pubDate>{date}</pubDate>
+        {f'<enclosure url="{escape(enclosure)}" length="{size}" />'
             if enclosure else ''}
         {extra}
     </item>"""
@@ -111,7 +120,11 @@ class choosing_link(TorznabTestCase):
         )
 
     def test_infohash_as_last_resort(self):
-        link = self.get_link(enclosure='', extra=self.infohash)
+        for extra in (
+            '<prowlarrindexer id="1" type="public">x</prowlarrindexer>',
+            '<jackettindexer id="x" /><type>public</type>'
+        ):
+            link = self.get_link(enclosure='', extra=self.infohash + extra)
         self.assertTrue(link.startswith('magnet:?'))
         self.assertEqual(get_magnet_infohash(link), 'a' * 40)
 
@@ -126,6 +139,33 @@ class choosing_link(TorznabTestCase):
             self.assertEqual(
                 self.get_link(enclosure='', extra=self.infohash + extra), ''
             )
+
+    def test_unknown_privacy_is_private(self):
+        self.assertEqual(self.get_link(enclosure='', extra=self.infohash), '')
+
+    def test_public_links_are_remembered(self):
+        """Magnet links of other torrents can't be used."""
+        magnet = f'<torznab:attr name="magneturl" value="{MAGNET}" />'
+        for privacy, is_public in (
+            ('', False),
+            ('<prowlarrindexer type="private">x</prowlarrindexer>', False),
+            ('<prowlarrindexer type="public">x</prowlarrindexer>', True),
+            ('<prowlarrindexer type="public">x</prowlarrindexer>'
+                '<type>private</type>', False)
+        ):
+            with self.subTest(privacy=privacy):
+                link = self.get_link(enclosure='', extra=magnet + privacy)
+                self.assertEqual(link, MAGNET)
+                self.assertEqual(public_links.contains(10, link), is_public)
+                self.assertFalse(public_links.contains(11, link))
+
+                # Automatic searches don't choose something that is refused
+                indexer_throttle.reset()
+                self.assertEqual(len(auto_search(1, 1)), is_public)
+
+                # Prowlarr redirects to the magnet link
+                link = self.get_link(extra=privacy)
+                self.assertEqual(public_links.contains(10, link), is_public)
 
     def test_webpage_is_no_download(self):
         self.assertEqual(
@@ -291,6 +331,109 @@ class searching(TorznabTestCase):
         self.assertFalse(manual_search(1, 1)[0]['match'])
 
 
+class malformed_items(TorznabTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.good = build_item('Example Comics #1 (1939)')
+        return
+
+    def discover(self) -> List[SearchResultData]:
+        async def discover():
+            indexer = IndexerClients.get_client(10)
+            try:
+                return await indexer.discover(datetime(2020, 1, 1))
+            finally:
+                await indexer.shutdown()
+        indexer_throttle.reset()
+        return run(discover())
+
+    def test_numbers(self):
+        for size in ('\u00b2', '\u0661', '9' * 5000, '-1', '1.5'):
+            for item in (
+                build_item('Example Comics #2 (1939)', 2, size=size),
+                build_item('Example Comics #2 (1939)', 2, extra=''.join(
+                    f'<torznab:attr name="{name}" value="{size}" />'
+                    for name in ('size', 'seeders', 'peers')
+                ))
+            ):
+                with self.subTest(size=size[:10]):
+                    self.items = [item, self.good]
+                    indexer_throttle.reset()
+                    results = self.query()
+                    self.assertEqual(len(results), 2)
+                    self.assertEqual({r['size'] for r in results}, {-1, 10})
+
+    def test_dates(self):
+        self.items = [
+            build_item('Example Comics #2 (1939)', 2, date='nonsense'),
+            build_item('Example Comics #3 (1939)', 3, date=''),
+            build_item(
+                'Example Comics #4 (1939)', 4, date='2026-12-01T10:00:00Z'
+            ),
+            self.good
+        ]
+        self.assertEqual(
+            [r['issue_number'] for r in self.discover()], [4.0, 1.0]
+        )
+
+    def test_unexpected_error_in_item(self):
+        self.items = [self.good, build_item('Fail'), self.good]
+        module = 'backend.implementations.indexer_clients.torrent.Torznab'
+
+        def fail(title: str) -> bool:
+            if title == 'Fail':
+                raise RuntimeError
+            return False
+
+        with patch(f'{module}.is_vip_release', fail):
+            indexer_throttle.reset()
+            self.assertEqual(len(self.query()), 2)
+            self.assertEqual(len(self.discover()), 2)
+
+    def test_failing_indexer(self):
+        """The results of other indexers are still used."""
+        from backend.features.search_discover import discover_downloads
+        from backend.implementations.indexer_clients.torrent.Torznab import \
+            TorznabIndexer
+        from backend.internals.db import commit, get_db
+
+        get_db().execute("""
+            INSERT INTO indexer_clients(
+                id, enabled, download_type, client_type, title, url,
+                api_path, api_key, categories, skip_vip, min_search_interval
+            ) SELECT
+                11, enabled, download_type, client_type, 'Broken', url,
+                api_path, api_key, categories, skip_vip, min_search_interval
+            FROM indexer_clients WHERE id = 10;
+        """)
+        commit()
+        self.items = [build_item(
+            'Example Comics #1 (1939)',
+            date=format_datetime(datetime.now(timezone.utc))
+        )]
+
+        def fail_for_one(original):
+            async def replacement(indexer, *args):
+                if indexer.id == 11:
+                    raise RuntimeError('Broken')
+                return await original(indexer, *args)
+            return replacement
+
+        for name in ('search', 'discover', 'shutdown'):
+            patcher = patch.object(
+                TorznabIndexer, name,
+                fail_for_one(getattr(TorznabIndexer, name))
+            )
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+        self.assertEqual(len(manual_search(1)), 1)
+        indexer_throttle.reset()
+        self.assertEqual(len(auto_search(1)), 1)
+        indexer_throttle.reset()
+        self.assertEqual(len(discover_downloads()[1]), 1)
+
+
 class vip_releases(TorznabTestCase):
     def setUp(self) -> None:
         super().setUp()
@@ -329,6 +472,37 @@ class indexer_options(TorznabTestCase):
         data = self.update(skip_vip=True, min_search_interval=5)
         self.assertIs(bool(data['skip_vip']), True)
         self.assertEqual(data['min_search_interval'], 5)
+
+    def test_masked_api_key(self):
+        """The data has the mask, which is not what should be stored."""
+        from backend.internals.db import get_db
+
+        def get_key() -> str:
+            return get_db().execute(
+                "SELECT api_key FROM indexer_clients WHERE id = 10;"
+            ).fetchone()[0]
+
+        self.assertNotIn('example', str(IndexerClients.get_all_data()[0][
+            'api_key'
+        ]))
+        data = self.update(title='New')
+        self.assertEqual(data['title'], 'New')
+        self.assertEqual(data['api_key'], '********')
+        self.assertEqual(get_key(), 'example')
+
+        self.raw = b'<caps />'
+        self.reply = (200, {'Content-Type': 'application/xml'})
+        test_data = {
+            k: data[k] for k in ('url', 'title', 'enabled', 'api_path',
+                                 'api_key', 'categories')
+        }
+        self.assertTrue(IndexerClients.test(
+            DownloadType.TORRENT, 'Torznab', indexer_id=10, **test_data
+        )['success'])
+        self.assertIn('apikey=example', self.server.requests[-1][1])
+
+        self.update(api_key='changed')
+        self.assertEqual(get_key(), 'changed')
 
     def test_defaults(self):
         data = self.update()

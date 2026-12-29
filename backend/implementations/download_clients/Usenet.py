@@ -43,6 +43,11 @@ class UsenetDownload(ExternalDownload, BaseDirectDownload):
     def sleep_event(self) -> Event:
         return self._sleep_event
 
+    @property
+    def is_storage_known(self) -> bool:
+        "Whether the client told where the files are. If not, it's a guess."
+        return self._is_storage_known
+
     def __init__(
         self,
         download_link: str,
@@ -83,6 +88,7 @@ class UsenetDownload(ExternalDownload, BaseDirectDownload):
         self._download_thread = None
         self._download_folder = settings.download_folder
         self._sleep_event = Event()
+        self._is_storage_known = False
 
         self._external_id: Union[str, None] = None
         if external_client:
@@ -126,7 +132,7 @@ class UsenetDownload(ExternalDownload, BaseDirectDownload):
         return
 
     def run(self) -> None:
-        self._external_id = self.external_client.add_download(
+        self._external_id, _ = self.external_client.add_download(
             self.download_link,
             RemoteMappings.local_to_remote(
                 self._external_client.id,
@@ -159,6 +165,7 @@ class UsenetDownload(ExternalDownload, BaseDirectDownload):
                 status['storage']
             )
             self._files = [storage]
+            self._is_storage_known = True
             self._download_folder = dirname(storage)
 
         if self.state not in (

@@ -35,6 +35,24 @@ ECF = ExternalClientField
 filename_magnet_link = compile(r'(?<=&dn=).*?(?=&)', IGNORECASE)
 
 
+SECRET_FIELDS = (ECF.PASSWORD.value, ECF.API_TOKEN.value)
+
+
+def _mask_secrets(data: Mapping[str, Any]) -> Dict[str, Any]:
+    """Replace the secrets in the data of a client, so that it can be shown.
+
+    Args:
+        data (Mapping[str, Any]): The data of the client.
+
+    Returns:
+        Dict[str, Any]: A copy of the data without the secrets.
+    """
+    return {
+        k: Constants.CREDENTIAL_REPLACEMENT if v and k in SECRET_FIELDS else v
+        for k, v in data.items()
+    }
+
+
 # region Base External Client
 class BaseExternalClient(ExternalDownloadClient):
     @property
@@ -94,7 +112,7 @@ class BaseExternalClient(ExternalDownloadClient):
         return
 
     def get_client_data(self) -> ExternalDownloadClientData:
-        return {
+        return cast(ExternalDownloadClientData, _mask_secrets({
             'id': self._id,
             'enabled': self._enabled,
             'download_type': self.download_type.value,
@@ -106,6 +124,28 @@ class BaseExternalClient(ExternalDownloadClient):
             'password': self._password,
             'api_token': self._api_token,
             'category': self._category
+        }))
+
+    def unmask_secrets(self, data: Mapping[str, Any]) -> Dict[str, Any]:
+        """Undo the masking of secrets, for the ones that were not changed.
+
+        Args:
+            data (Mapping[str, Any]): The data, possibly with masked secrets.
+
+        Returns:
+            Dict[str, Any]: A copy of the data with the actual secrets.
+        """
+        stored = {
+            ECF.PASSWORD.value: self._password,
+            ECF.API_TOKEN.value: self._api_token
+        }
+        return {
+            k: (
+                stored[k]
+                if k in stored and v == Constants.CREDENTIAL_REPLACEMENT else
+                v
+            )
+            for k, v in data.items()
         }
 
     def update_client(self, data: Mapping[str, Any]) -> None:
@@ -116,6 +156,7 @@ class BaseExternalClient(ExternalDownloadClient):
         ).fetchone() is not None:
             raise ExternalClientDownloading(self.id)
 
+        data = self.unmask_secrets(data)
         filtered_data: Dict[str, Any] = {}
         for key in ECF._member_map_.values():
             if key in self.required_tokens and key.value not in data:
@@ -245,19 +286,24 @@ def join_client_path(folder: str, name: str) -> str:
 class BaseTorrentClient(BaseExternalClient):
     "Keeps track of torrents in a client"
 
-    ADD_GRACE_PERIOD = 120.0 # seconds
+    MISSING_TIMEOUT = 600.0 # seconds
     """
-    Clients could need some time before showing an added torrent. A torrent
-    missing in the client is only seen as removed after this time.
+    Clients could need some time before showing an added torrent, or all of them
+    after a restart. A torrent is only seen as removed after it was missing for
+    this long, not counting the time that the client wasn't working.
     """
+
+    MAX_LISTING_GAP = 120.0 # seconds
+    "Maximum time between two listings that counts as missing"
 
     def __init__(self, client_id: int) -> None:
         super().__init__(client_id)
 
         self.last_update: float = 0.0
+        self.last_listing: Union[float, None] = None
         self.statuses: Dict[str, Union[ExternalDownloadStatus, None]] = {}
         self.fail_timestamps: Dict[str, Union[float, None]] = {}
-        self.added_timestamps: Dict[str, float] = {}
+        self.missing_times: Dict[str, float] = {}
         self.settings = Settings()
         return
 
@@ -282,15 +328,13 @@ class BaseTorrentClient(BaseExternalClient):
         """
         ...
 
-    def _track(self, torrent_id: str, just_added: bool) -> None:
+    def _track(self, torrent_id: str) -> None:
         """Start keeping track of the status of a torrent.
 
         Args:
             torrent_id (str): The ID of the torrent.
-            just_added (bool): Whether the torrent was just added.
         """
-        if just_added:
-            self.added_timestamps[torrent_id] = time()
+        self.missing_times.pop(torrent_id, None)
         self.fail_timestamps[torrent_id] = None
         # Force update on next request
         self.last_update = 0.0
@@ -303,19 +347,37 @@ class BaseTorrentClient(BaseExternalClient):
             self.last_update = time()
             return
 
+        previous_listing, self.last_listing = self.last_listing, None
         torrents = self._list_torrents(tracked_ids)
+        self.last_listing = time()
+        time_passed = 0.0
+        if previous_listing is not None:
+            time_passed = min(
+                max(self.last_listing - previous_listing, 0.0),
+                self.MAX_LISTING_GAP
+            )
 
         for t_id in tracked_ids:
             torrent = torrents.get(t_id)
             if torrent is None:
-                is_new = (
-                    self.added_timestamps.get(t_id, 0.0)
-                    + self.ADD_GRACE_PERIOD
-                ) > time()
-                self.statuses[t_id] = {} if is_new else None # type: ignore
+                missing_time = self.missing_times.get(t_id)
+                if missing_time is None:
+                    LOGGER.warning(
+                        "Torrent %s is not in client %s at the moment",
+                        t_id, self.title
+                    )
+                    missing_time = 0.0
+                else:
+                    missing_time += time_passed
+                self.missing_times[t_id] = missing_time
+
+                if missing_time < self.MISSING_TIMEOUT:
+                    self.statuses[t_id] = {} # type: ignore
+                else:
+                    self.statuses[t_id] = None
                 continue
 
-            self.added_timestamps.pop(t_id, None)
+            self.missing_times.pop(t_id, None)
 
             state = torrent['state']
             if state is None:
@@ -369,7 +431,7 @@ class BaseTorrentClient(BaseExternalClient):
         torrents = self._list_torrents(torrent_ids)
         for torrent_id in torrent_ids:
             if torrent_id in torrents:
-                self._track(torrent_id, just_added=False)
+                self._track(torrent_id)
                 return torrent_id
         return None
 
@@ -394,7 +456,7 @@ class BaseTorrentClient(BaseExternalClient):
         download_id: str
     ) -> Union[ExternalDownloadStatus, None]:
         if download_id not in self.statuses:
-            self._track(download_id, just_added=False)
+            self._track(download_id)
 
         if (
             self.last_update + Constants.EXTERNAL_CLIENT_UPDATE_INTERVAL
@@ -412,6 +474,7 @@ class BaseTorrentClient(BaseExternalClient):
         """
         self.statuses.pop(download_id, None)
         self.fail_timestamps.pop(download_id, None)
+        self.missing_times.pop(download_id, None)
         return
 
 
@@ -516,7 +579,8 @@ class ExternalClients:
         base_url: str,
         username: Union[str, None],
         password: Union[str, None],
-        api_token: Union[str, None]
+        api_token: Union[str, None],
+        client_id: Union[int, None] = None
     ) -> ClientTestResult:
         """Test whether an external client is supported, working and available.
 
@@ -540,12 +604,24 @@ class ExternalClients:
                 to the client.
                 Allowed to be `None` if not applicable.
 
+            client_id (Union[int, None], optional): The ID of the client that is
+                being edited. Its stored secrets are used for the masked ones.
+                Defaults to None.
+
         Raises:
             InvalidKeyValue: One of the parameters has an invalid argument.
+            ExternalClientNotFound: The ID does not link to any client.
 
         Returns:
             ClientTestResult: Whether the test was successful.
         """
+        if client_id is not None:
+            secrets = cast(
+                BaseExternalClient, cls.get_client(client_id)
+            ).unmask_secrets({'password': password, 'api_token': api_token})
+            password = secrets['password']
+            api_token = secrets['api_token']
+
         try:
             type_clients = cls.clients[download_type]
         except KeyError:
@@ -710,7 +786,7 @@ class ExternalClients:
         """
         result = cast(List[ExternalDownloadClientData], [
             {
-                **client,
+                **_mask_secrets(client),
                 "required_tokens": [
                     rt.value
                     for rt in cls.clients

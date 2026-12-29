@@ -1,13 +1,16 @@
 # -*- coding: utf-8 -*-
 
+from os import makedirs
 from os.path import basename, join, sep
 from re import IGNORECASE, compile
 from threading import Thread
 from time import perf_counter
 from typing import Any, Dict, List, Tuple, Union
+from uuid import uuid4
 
 from requests import RequestException, Response
 
+from backend.base.atomic import TEMP_PREFIX
 from backend.base.custom_exceptions import (DownloadLinkBroken,
                                             DownloadLinkRejected,
                                             DownloadServiceRateLimitReached,
@@ -20,8 +23,7 @@ from backend.base.files import extensionless_filepath
 from backend.base.helpers import Session, normalize_download_link_to_filename
 from backend.base.logging import LOGGER
 from backend.implementations.flaresolverr import FlareSolverr
-from backend.implementations.naming import (generate_issue_name,
-                                            same_name_indexing)
+from backend.implementations.naming import generate_issue_name
 from backend.implementations.volumes import Volume
 from backend.internals.server import QueueStatusEvent, WebSocket
 from backend.internals.settings import Settings
@@ -30,10 +32,21 @@ from backend.internals.settings import Settings
 file_extension_regex = compile(r'(?<=\.|\/)(?:tar\.gz|[\w\d]{2,4})(?=$|;|\s|\"|\?|#)', IGNORECASE)
 file_name_regex = compile(r'filename(?:=\"|\*=UTF-8\'\')(.*?)\.(?:tar\.gz|[a-z]{2,4})\"?$', IGNORECASE)
 DOWNLOAD_CHUNK_SIZE = 4194304 # 4MB Chunks
+PRIVATE_FOLDER_PREFIX = f'{TEMP_PREFIX}download-'
 # autopep8: on
 
 
 class BaseDirectDownload(Download):
+    _private_folder: Union[str, None] = None
+
+    @property
+    def private_folder(self) -> Union[str, None]:
+        """
+        The folder that only has the files of this download, made once the
+        download runs. `None` if an external client downloads the files.
+        """
+        return self._private_folder
+
     @property
     def id(self) -> int:
         return self._id # type: ignore
@@ -301,15 +314,26 @@ class BaseDirectDownload(Download):
 
     def _build_filename(self, response: Union[Response, None]) -> str:
         extension = self._extract_extension(response)
-        planned_name = join(
+        # The files of torrents are often in the download folder too, and can
+        # have the same name. So never put a file directly in that folder.
+        self._private_folder = join(
             self._download_folder,
+            PRIVATE_FOLDER_PREFIX + uuid4().hex
+        )
+        return join(
+            self._private_folder,
             '_'.join(self._filename_body.split(sep)) + extension
         )
-        indexed_name = same_name_indexing(
-            self._download_folder,
-            {planned_name: planned_name}
-        )
-        return indexed_name[planned_name]
+
+    def _create_private_folder(self) -> None:
+        """Create the folder for the files of this download.
+
+        Raises:
+            FileExistsError: The folder exists already, so it's not ours.
+        """
+        if self._private_folder is not None:
+            makedirs(self._private_folder)
+        return
 
     def run(self) -> None:
         self._state = DownloadState.DOWNLOADING_STATE
@@ -322,7 +346,8 @@ class BaseDirectDownload(Download):
         start_time = perf_counter()
         tries_left = Constants.TOTAL_RETRIES
         is_stopped = False
-        with open(self.files[0], 'wb') as f:
+        self._create_private_folder()
+        with open(self.files[0], 'xb') as f:
             while tries_left > 0:
                 tries_left -= 1
                 if not self._supports_range_header:

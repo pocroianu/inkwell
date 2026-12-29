@@ -1388,3 +1388,48 @@ def _migrate_add_torrent_file_support() -> None:
     """)
 
     return
+
+
+@DatabaseMigrationHandler.register_handler(55)
+def _migrate_remove_api_keys_from_links() -> None:
+    from backend.base.helpers import get_link_identity
+
+    cursor = get_db()
+
+    # The link isn't needed anymore when we have the torrent file
+    for row in cursor.execute("""
+        SELECT id, download_link
+        FROM download_queue
+        WHERE torrent_file IS NOT NULL;
+    """).fetchall():
+        cursor.execute(
+            "UPDATE download_queue SET download_link = ? WHERE id = ?;",
+            (get_link_identity(row["download_link"]), row["id"])
+        )
+
+    for row in cursor.execute("""
+        SELECT id, web_link, download_link
+        FROM blocklist
+        WHERE download_link IS NOT NULL
+                AND download_service IN ('Torrent', 'Usenet')
+            OR download_link IS NULL AND web_link LIKE '%apikey=%';
+    """).fetchall():
+        # Broken NZB links were stored as if they were a web page
+        is_web_link = row["download_link"] is None
+        cursor.execute(
+            """
+            UPDATE OR REPLACE blocklist
+            SET download_link = ?, web_link = ?,
+                download_service = COALESCE(download_service, 'Usenet')
+            WHERE id = ?;
+            """,
+            (
+                get_link_identity(
+                    row["web_link"] if is_web_link else row["download_link"]
+                ),
+                None if is_web_link else row["web_link"],
+                row["id"]
+            )
+        )
+
+    return

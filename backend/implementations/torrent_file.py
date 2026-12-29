@@ -9,13 +9,18 @@ from binascii import Error as BinasciiError, unhexlify
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 from hashlib import sha1, sha256
+from ipaddress import IPv4Address, IPv6Address, IPv6Network, ip_address
 from re import compile
+from socket import SOCK_STREAM, getaddrinfo
 from threading import Lock
 from time import monotonic, time
-from typing import Any, Dict, List, Tuple, Union
+from typing import Any, Collection, Dict, List, Tuple, Union
 from urllib.parse import parse_qs, urljoin, urlsplit
 
-from requests import RequestException, Response, Session as RSession
+from requests import (PreparedRequest, RequestException, Response,
+                      Session as RSession)
+from requests.adapters import HTTPAdapter
+from requests.utils import get_environ_proxies
 
 from backend.base.custom_exceptions import EnqueuingDownloadFailure
 from backend.base.definitions import Constants, EnqueuingDownloadFailureReason
@@ -33,6 +38,15 @@ MAX_TORRENT_REDIRECTS = 5
 MAX_TORRENT_FETCH_TIME = 120.0 # seconds
 "The maximum time that receiving the body of a .torrent file can take"
 
+MAX_BENCODE_VALUES = 250_000
+"""
+The maximum amount of values in a .torrent file. Every file in the torrent takes
+at most about ten, and every value takes more memory than it does in the file.
+"""
+
+MAX_PUBLIC_LINKS = 10_000
+"How many of the links that are for a public torrent are remembered"
+
 MAX_BENCODE_DEPTH = 64
 "The maximum nesting of lists and dictionaries in a .torrent file"
 
@@ -47,6 +61,9 @@ DEFAULT_RATE_LIMIT_PAUSE = 300.0 # seconds
 
 MAX_RATE_LIMIT_PAUSE = 86400.0 # seconds
 "The maximum time that an indexer can request to be left alone"
+
+NAT64_NETWORK = IPv6Network('64:ff9b::/96')
+"The IPv6 addresses that have an IPv4 address at the end"
 
 bencode_int_regex = compile(rb'-?\d+')
 
@@ -66,6 +83,7 @@ class _BencodeReader:
     def __init__(self, data: bytes) -> None:
         self.data = data
         self.info_span: Union[Tuple[int, int], None] = None
+        self.value_count = 0
         return
 
     def read(self) -> Any:
@@ -99,6 +117,10 @@ class _BencodeReader:
     def __read_value(self, start: int, depth: int) -> Tuple[Any, int]:
         if depth > MAX_BENCODE_DEPTH:
             raise InvalidTorrent("Nested too deep")
+
+        self.value_count += 1
+        if self.value_count > MAX_BENCODE_VALUES:
+            raise InvalidTorrent("Too many values")
 
         token = self.data[start:start + 1]
         if token == b'i':
@@ -308,6 +330,44 @@ class _FetchCooldowns:
 fetch_cooldowns = _FetchCooldowns()
 
 
+class _PublicLinks:
+    """
+    Remembers which of the links in search results are for a torrent that is
+    explicitly marked as public by the indexer. Of all others, the magnet link
+    can't be used because the torrent could be private.
+    """
+
+    def __init__(self) -> None:
+        self.__lock = Lock()
+        self.__entries: Dict[Tuple[int, str], None] = {}
+        return
+
+    def add(self, indexer_id: int, link: str) -> None:
+        with self.__lock:
+            self.__entries.pop((indexer_id, link), None)
+            self.__entries[(indexer_id, link)] = None
+            while len(self.__entries) > MAX_PUBLIC_LINKS:
+                del self.__entries[next(iter(self.__entries))]
+        return
+
+    def discard(self, indexer_id: int, link: str) -> None:
+        with self.__lock:
+            self.__entries.pop((indexer_id, link), None)
+        return
+
+    def contains(self, indexer_id: int, link: str) -> bool:
+        with self.__lock:
+            return (indexer_id, link) in self.__entries
+
+    def clear(self) -> None:
+        with self.__lock:
+            self.__entries.clear()
+        return
+
+
+public_links = _PublicLinks()
+
+
 class TorrentFetchFailure(EnqueuingDownloadFailure):
     "Failed to fetch the torrent file"
 
@@ -370,13 +430,168 @@ def _read_body(response: Response) -> bytes:
     return bytes(body)
 
 
-def fetch_torrent(url: str) -> Union[TorrentFile, str]:
+class _PinnedAdapter(HTTPAdapter):
+    """
+    For requests to a URL with an IP address in it, while the certificate
+    still has to be the one of the host.
+    """
+
+    def __init__(self, host: str) -> None:
+        self.__tls_options = {'server_hostname': host, 'assert_hostname': host}
+        super().__init__()
+        return
+
+    def init_poolmanager(self, *args: Any, **kwargs: Any) -> None:
+        super().init_poolmanager(*args, **kwargs, **self.__tls_options)
+        return
+
+    def proxy_manager_for(self, proxy: str, **proxy_kwargs: Any) -> Any:
+        return super().proxy_manager_for(
+            proxy, **proxy_kwargs, **self.__tls_options
+        )
+
+
+def _is_public_address(address: str) -> bool:
+    """Check whether an IP address is on the public internet.
+
+    Args:
+        address (str): The IPv4 or IPv6 address.
+
+    Returns:
+        bool: Whether it's a public address. `False` for addresses that are
+            private, loopback, link-local, multicast, etc.
+    """
+    ip = ip_address(address)
+    if isinstance(ip, IPv6Address):
+        if ip.scope_id is not None:
+            return False
+
+        # IPv6 addresses that lead to an IPv4 address
+        embedded = ip.ipv4_mapped or ip.sixtofour
+        if ip in NAT64_NETWORK:
+            embedded = IPv4Address(int(ip) & 0xFFFFFFFF)
+        if embedded is not None:
+            return _is_public_address(str(embedded))
+
+    return ip.is_global and not ip.is_multicast
+
+
+def _resolve_public_host(host: str, port: int) -> str:
+    """Get the IP address of a host. The connection should be made to this
+    address, as the host could resolve to something else the next time.
+
+    Args:
+        host (str): The host name or IP address.
+        port (int): The port.
+
+    Raises:
+        InvalidTorrent: The host can't be resolved or isn't public.
+
+    Returns:
+        str: The IP address.
+    """
+    try:
+        addresses = [
+            str(info[4][0])
+            for info in getaddrinfo(host, port, type=SOCK_STREAM)
+        ]
+        is_public = all(_is_public_address(a) for a in addresses)
+    except (OSError, ValueError):
+        raise InvalidTorrent("Host of redirect can't be resolved") from None
+
+    if not addresses or not is_public:
+        raise InvalidTorrent("Redirect to a host that is not public")
+    return addresses[0]
+
+
+def _normalise_url(url: str) -> str:
+    """Normalise a URL in the same way as the library that will request it, so
+    that we both see the same host in it.
+
+    Args:
+        url (str): The URL.
+
+    Raises:
+        RequestException: The URL is not valid.
+
+    Returns:
+        str: The normalised URL.
+    """
+    prepared = PreparedRequest()
+    prepared.prepare_url(url, None)
+    return str(prepared.url)
+
+
+def _request(
+    session: RSession,
+    url: str,
+    trusted_hosts: Collection[str]
+) -> Response:
+    """Make a request, only if the host is trusted or on the public internet.
+
+    Args:
+        session (RSession): The session to make the request with.
+        url (str): The normalised URL.
+        trusted_hosts (Collection[str]): The hosts that are allowed whatever
+            their address is.
+
+    Raises:
+        InvalidTorrent: Not allowed to connect to the host.
+        RequestException: Connection failed.
+
+    Returns:
+        Response: The (streaming) response.
+    """
+    options: Dict[str, Any] = {
+        'stream': True,
+        'allow_redirects': False,
+        'timeout': Constants.REQUEST_TIMEOUT
+    }
+
+    parts = urlsplit(url)
+    host = (parts.hostname or '').lower()
+    if host in trusted_hosts:
+        session.mount('https://', HTTPAdapter())
+        return session.get(url, **options)
+
+    address = _resolve_public_host(
+        host, parts.port or (443 if parts.scheme == 'https' else 80)
+    )
+    credentials, separator, netloc = parts.netloc.rpartition('@')
+    address = f'[{address}]' if ':' in address else address
+    if parts.port:
+        address += f':{parts.port}'
+
+    # Based on the actual host. The empty ones prevent that it's
+    # determined again using the address.
+    environment_proxies = get_environ_proxies(url)
+    options['proxies'] = {
+        key: environment_proxies.get(key)
+        for key in ('http', 'https', 'all')
+    }
+    session.mount('https://', _PinnedAdapter(host))
+    return session.get(
+        parts._replace(netloc=credentials + separator + address).geturl(),
+        headers={'Host': netloc},
+        **options
+    )
+
+
+def fetch_torrent(
+    url: str,
+    indexer_host: Union[str, None] = None
+) -> Union[TorrentFile, str]:
     """Fetch a .torrent file. Makes exactly one attempt, because repeating a
     failed request can hurt the account on a private tracker.
 
     Args:
         url (str): The HTTP(S) URL to the torrent file, or to something that
             redirects to one or to a magnet link.
+
+        indexer_host (Union[str, None], optional): The host of the indexer.
+            Redirects are only followed to this host, to the host of the URL
+            and to hosts on the public internet.
+            Defaults to None.
 
     Raises:
         TorrentFetchFailure: The torrent couldn't be fetched, or the response
@@ -388,21 +603,21 @@ def fetch_torrent(url: str) -> Union[TorrentFile, str]:
     """
     # Not the Session from helpers as that one retries, logs the full URL on
     # failure and reads the complete body of error responses.
+    trusted_hosts = {(indexer_host or '').lower()} - {''}
     with RSession() as session:
         session.headers.update({"User-Agent": Constants.DEFAULT_USERAGENT})
 
-        for _ in range(MAX_TORRENT_REDIRECTS + 1):
+        for redirect_count in range(MAX_TORRENT_REDIRECTS + 1):
             if urlsplit(url).scheme.lower() not in ('http', 'https'):
                 LOGGER.warning("Torrent link has unsupported protocol")
                 raise TorrentFetchFailure(EDFR.LINK_BROKEN)
 
             try:
-                with session.get(
-                    url,
-                    stream=True,
-                    allow_redirects=False,
-                    timeout=Constants.REQUEST_TIMEOUT
-                ) as response:
+                url = _normalise_url(url)
+                if redirect_count == 0:
+                    trusted_hosts.add((urlsplit(url).hostname or '').lower())
+
+                with _request(session, url, trusted_hosts) as response:
                     if response.is_redirect:
                         url = urljoin(url, response.headers['Location'])
                         if url.lower().startswith('magnet:?'):

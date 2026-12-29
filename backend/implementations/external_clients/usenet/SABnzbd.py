@@ -5,7 +5,7 @@ SABnzbd external download client (usenet).
 """
 
 from time import time
-from typing import Any, Dict, List, Union
+from typing import Any, Dict, List, Tuple, Union
 
 from requests.exceptions import RequestException
 
@@ -216,7 +216,7 @@ class SABnzbd(BaseExternalClient):
         download_link: str,
         target_folder: str,
         download_name: Union[str, None]
-    ) -> str:
+    ) -> Tuple[str, bool]:
         if download_name:
             existing = self.find_download(download_name)
             if existing:
@@ -226,7 +226,7 @@ class SABnzbd(BaseExternalClient):
                 )
                 self.statuses[existing] = None
                 self._update_statuses()
-                return existing
+                return existing, True
 
         params: Dict[str, Any] = {
             'mode': 'addurl',
@@ -247,7 +247,7 @@ class SABnzbd(BaseExternalClient):
         nzo_id: str = nzo_ids[0]
         self.statuses[nzo_id] = None
         self._update_statuses()
-        return nzo_id
+        return nzo_id, False
 
     def get_download(
         self,

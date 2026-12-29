@@ -840,7 +840,12 @@ def api_indexers_test():
     except ValueError:
         raise InvalidKeyValue("download_type", data["download_type"])
 
-    result = IndexerClients.test(**data)
+    # Given when editing, to be able to use the stored API key
+    indexer_id = request.get_json().get('id')
+    if not (indexer_id is None or isinstance(indexer_id, int)):
+        raise InvalidKeyValue('id', indexer_id)
+
+    result = IndexerClients.test(**data, indexer_id=indexer_id)
     return return_api(result)
 
 
@@ -1364,8 +1369,8 @@ def api_download_history():
 
 @api.route('/activity/folder', methods=['DELETE'])
 def api_empty_download_folder():
-    DownloadHandler().empty_download_folder()
-    return return_api({})
+    kept = DownloadHandler().empty_download_folder()
+    return return_api({'kept': kept})
 
 
 # region Blocklist
@@ -1592,7 +1597,12 @@ def api_external_clients_test():
     except ValueError:
         raise InvalidKeyValue("download_type", data["download_type"])
 
-    result = ExternalClients.test(**data)
+    # Given when editing, to be able to use the stored secrets
+    client_id = request.get_json().get('id')
+    if not (client_id is None or isinstance(client_id, int)):
+        raise InvalidKeyValue('id', client_id)
+
+    result = ExternalClients.test(**data, client_id=client_id)
     return return_api(result)
 
 

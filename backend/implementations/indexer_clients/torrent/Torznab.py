@@ -18,11 +18,13 @@ from backend.base.file_extraction import extract_filename_data
 from backend.base.helpers import (AsyncSession, CommaList,
                                   Session, build_magnet_link)
 from backend.base.logging import LOGGER
-from backend.implementations.indexer_client_manager import (BaseIndexerClient,
-                                                            IndexerClients)
+from backend.implementations.indexer_client_manager import (
+    BaseIndexerClient, IndexerClients, parse_feed_date, parse_feed_number,
+    process_quietly)
 from backend.implementations.indexer_throttle import indexer_throttle
 from backend.implementations.torrent_file import (DEFAULT_RATE_LIMIT_PAUSE,
-                                                  parse_retry_after)
+                                                  parse_retry_after,
+                                                  public_links)
 from backend.implementations.torrent_releases import (clean_release_title,
                                                       is_vip_release)
 
@@ -48,11 +50,40 @@ class TorznabIndexer(BaseIndexerClient):
         return
 
     @staticmethod
+    def __is_public(item: Element, torznab_keys: Dict[str, str]) -> bool:
+        """Check whether an item is explicitly marked as a public torrent.
+
+        Args:
+            item (Element): The item.
+            torznab_keys (Dict[str, str]): The torznab attributes of the item.
+
+        Returns:
+            bool: Whether it's public. `False` if not known.
+        """
+        privacy = {
+            p.strip().lower()
+            for p in (
+                *(
+                    el.attrib.get('type', '')
+                    for tag in ('prowlarrindexer', 'jackettindexer')
+                    for el in item.findall(tag)
+                ),
+                item.findtext('type') or ''
+            )
+            if p.strip()
+        }
+        return privacy == {'public'} and all(
+            torznab_keys.get(key, '0').strip('0.') == ''
+            for key in ('minimumratio', 'minimumseedtime')
+        )
+
+    @staticmethod
     def __select_link(
         item: Element,
         torznab_keys: Dict[str, str],
         title: str,
-        web_link: Union[str, None]
+        web_link: Union[str, None],
+        is_public: bool
     ) -> str:
         """Choose which of the links of an item to download from. A link to a
         torrent file is preferred, as a magnet link doesn't work for the
@@ -63,6 +94,7 @@ class TorznabIndexer(BaseIndexerClient):
             torznab_keys (Dict[str, str]): The torznab attributes of the item.
             title (str): The title of the item.
             web_link (Union[str, None]): The link to the page of the release.
+            is_public (bool): Whether the torrent is certainly public.
 
         Returns:
             str: The link, or an empty string if there is no usable one.
@@ -91,19 +123,7 @@ class TorznabIndexer(BaseIndexerClient):
                 return candidate
 
         # Last resort, as the magnet link will have public trackers
-        privacy = [
-            el.attrib.get('type', '')
-            for tag in ('prowlarrindexer', 'jackettindexer')
-            for el in item.findall(tag)
-        ] + [item.findtext('type') or '']
-        is_private = (
-            any('private' in p.lower() for p in privacy)
-            or any(
-                torznab_keys.get(key, '0').strip('0.') != ''
-                for key in ('minimumratio', 'minimumseedtime')
-            )
-        )
-        if torznab_keys.get('infohash') and not is_private:
+        if torznab_keys.get('infohash') and is_public:
             return build_magnet_link(torznab_keys['infohash'].lower(), title)
 
         return ''
@@ -130,9 +150,21 @@ class TorznabIndexer(BaseIndexerClient):
         web_link = comments if comments.startswith("http") else None
 
         enclosure_el = item.find('enclosure')
-        link = self.__select_link(item, torznab_keys, title, web_link)
+        is_public = self.__is_public(item, torznab_keys)
+        link = self.__select_link(
+            item, torznab_keys, title, web_link, is_public
+        )
         if not link:
             return None
+
+        # Needed when downloading, but the browser only sends the link back
+        if is_public:
+            public_links.add(self._id, link)
+        else:
+            public_links.discard(self._id, link)
+        is_refused_magnet = (
+            link.lower().startswith('magnet:') and not is_public
+        )
 
         identifier = None
         if web_link and (
@@ -151,17 +183,13 @@ class TorznabIndexer(BaseIndexerClient):
             size = enclosure_el.attrib.get("length", "")
         if not size:
             size = item.findtext("size") or size
-        if size.isdigit():
-            parsed_size = int(size)
-        else:
+        parsed_size = parse_feed_number(size)
+        if parsed_size is None:
             parsed_size = -1
 
         # Seeders/Leechers
-        seeders, leechers = None, None
-        if torznab_keys.get("seeders", "").isdigit():
-            seeders = int(torznab_keys["seeders"])
-        if torznab_keys.get("peers", "").isdigit():
-            leechers = int(torznab_keys["peers"])
+        seeders = parse_feed_number(torznab_keys.get("seeders"))
+        leechers = parse_feed_number(torznab_keys.get("peers"))
 
         # Extract title without author if it's available, as they could be hard
         # to tell apart
@@ -187,7 +215,10 @@ class TorznabIndexer(BaseIndexerClient):
             "leechers": leechers,
             "identifier": identifier,
             "vip": is_vip,
-            "auto_ignore": is_vip and bool(self._skip_vip)
+            "auto_ignore": (
+                is_vip and bool(self._skip_vip)
+                or is_refused_magnet
+            )
         }
 
     async def __fetch_items(self, query: str) -> List[Element]:
@@ -275,7 +306,7 @@ class TorznabIndexer(BaseIndexerClient):
     async def search(self, query: SearchQuery) -> QueryResult:
         formatted_results: List[SearchResultData] = []
         for item in await self.__fetch_items(query['query']):
-            processed_item = self.__process_item(item)
+            processed_item = process_quietly(self.__process_item, item)
             if processed_item is not None:
                 formatted_results.append(processed_item)
 
@@ -287,19 +318,12 @@ class TorznabIndexer(BaseIndexerClient):
     async def discover(self, last_check: datetime) -> List[SearchResultData]:
         formatted_results: List[SearchResultData] = []
         for item in await self.__fetch_items(''):
-            processed_item = self.__process_item(item)
+            processed_item = process_quietly(self.__process_item, item)
             if processed_item is None:
                 continue
 
-            date = item.findtext('pubDate')
-            if not date:
-                continue
-            parsed_date = (
-                datetime
-                .strptime(date, "%a, %d %b %Y %H:%M:%S %z")
-                .replace(tzinfo=None)
-            )
-            if last_check > parsed_date:
+            parsed_date = parse_feed_date(item.findtext('pubDate'))
+            if parsed_date is None or last_check > parsed_date:
                 continue
 
             formatted_results.append(processed_item)
