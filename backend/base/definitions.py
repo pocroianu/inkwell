@@ -76,6 +76,12 @@ class Constants:
     DB_TIMEOUT = 10.0 # seconds
     "Seconds to wait on database command before timing out"
 
+    DB_FAILURE_RETRIES = 3
+    "How many times to try something important when the database is locked"
+
+    DB_FAILURE_DELAY = 1.0 # seconds
+    "Seconds to wait in-between those tries"
+
     DB_REVERT_TIME = 60.0 # seconds
     """
     After a new database is imported, how long the user has to access the web-UI
@@ -118,6 +124,18 @@ class Constants:
     LOGIN_GLOBAL_SLOWDOWN = 1.0 # seconds
     "The time between login attempts when all clients are slowed down"
 
+    LOGIN_NEWCOMER_ATTEMPTS = 5
+    """
+    The amount of failed login attempts within the window of an address, for
+    which it isn't slowed down by the attempts of all clients together
+    """
+
+    LOGIN_NEWCOMER_SLOWDOWN = 0.2 # seconds
+    """
+    The time between login attempts of all addresses with only a few attempts,
+    when all clients are slowed down
+    """
+
     LOGIN_MAX_CONCURRENT = 2
     "Amount of passwords that are checked at the same time, as that's heavy"
 
@@ -143,6 +161,15 @@ class Constants:
     """
     How long a sub-process waits on a full websocket queue before dropping
     the event
+    """
+
+    MAX_POOL_PROCESSES = 3
+    "The maximum amount of processes to convert files, export metadata, etc."
+
+    MEMORY_PER_POOL_PROCESS = 160 * 1024 ** 2 # bytes
+    """
+    The part of the memory limit of the container that there should be for every
+    process in a pool, which leaves enough for the main process
     """
 
     ARCHIVE_TOOL = "bsdtar"
@@ -623,6 +650,7 @@ class EnqueuingDownloadFailureReason(BaseEnum):
     LINK_BROKEN = "link_broken"
     LINK_RATE_LIMITED = "link_rate_limited"
     LINK_ACCESS_DENIED = "link_access_denied"
+    LINK_NOT_ON_INDEXER = "link_not_on_indexer"
     NO_DOWNLOAD_CLIENT_AVAILABLE = "no_download_client_available"
 
     # Torrent that contains multiple releases

@@ -55,9 +55,10 @@ const enqueueFailureReasonMap = {
     link_broken: "Download link broken",
     link_rate_limited: "Download link rate limited",
 	link_access_denied: "The indexer refused the download (e.g. release is only for VIP users). Don't keep trying, as that could hurt your account.",
+	link_not_on_indexer: "The download link goes to an internal address that isn't the one of the indexer. If it's the same indexer under another address, change the URL of the indexer in Inkwell to the address that is in its links. The logs have both addresses.",
 	pack_no_matching_files: "The pack doesn't contain a file that matches a wanted issue",
 	pack_not_inspectable: "Can't check whether the pack contains a wanted issue. Use force download to download it anyway.",
-	magnet_not_public: "The indexer only gives a magnet link and doesn't say that the torrent is public. Downloading it could leak a private torrent to public peers. If you restarted Inkwell since searching, then search again.",
+	magnet_not_public: "The indexer only gives a magnet link and doesn't say that the torrent is public. Downloading it could leak a private torrent to public peers. The indexer needs to report the type 'public' for its results (Prowlarr and Jackett do that for public indexers) and no minimum ratio or seed time. If you restarted Inkwell since searching, then search again.",
 	no_download_client_available: "No download client available"
 }
 

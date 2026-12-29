@@ -3,6 +3,8 @@
 import unittest
 from base64 import b64decode
 from json import dumps, loads
+from os import makedirs
+from os.path import dirname, join
 from typing import Any, Dict, List
 from unittest.mock import patch
 
@@ -11,6 +13,7 @@ from backend.base.custom_exceptions import (ClientNotWorking,
 from backend.base.definitions import DownloadState, DownloadType
 from backend.implementations.external_client_manager import (
     BaseTorrentClient, ExternalClients, join_client_path)
+from backend.implementations.seeding import get_protected_files
 from backend.implementations.torrent_file import parse_torrent
 from backend.internals.db import commit, get_db
 from tests.Tbackend.app_case import AppTestCase
@@ -248,6 +251,28 @@ class deluge(ClientTestCase):
         with patch.object(BaseTorrentClient, 'MISSING_TIMEOUT', 0.0):
             self.assertIsNone(self.get_status())
 
+    def test_renamed_files(self):
+        """The name of the torrent stays the same, so the files have to be
+        asked. Only for the ones that are in one of our folders."""
+        self.put()
+        paths = []
+        for name in ('Renamed/001.cbz', 'loose.cbz', 'other.cbz'):
+            paths.append(join(self.volume_folder, name))
+            makedirs(dirname(paths[-1]), exist_ok=True)
+            with open(paths[-1], 'wb'):
+                pass
+        self.torrents['b' * 40] = dict(
+            self.torrents[self.infohash], download_location='/data/movies'
+        )
+        self.torrents[self.infohash].update({
+            'download_location': self.volume_folder,
+            'files': [{'path': 'Renamed/001.cbz'}, {'path': 'loose.cbz'}]
+        })
+        self.assertEqual(set(get_protected_files(paths)), set(paths[:2]))
+        self.assertEqual(self.get_calls('core.get_torrents_status')[-1], [
+            {'id': [self.infohash]}, ['files']
+        ])
+
 
 class transmission(ClientTestCase):
     client_type = 'Transmission'
@@ -294,6 +319,20 @@ class transmission(ClientTestCase):
         self.assert_state(DS.SEEDING_STATE, error=0, status=0)
         self.assert_state(DS.PAUSED_STATE, percent_done=0.5)
         self.assert_state(DS.DOWNLOADING_STATE, status=42)
+
+    def test_files(self):
+        self.torrents[self.infohash] = {
+            'hash_string': self.infohash,
+            'files': [{'name': 'Example Pack/001.cbz'}]
+        }
+        self.torrents['b' * 40] = {'hash_string': 'b' * 40}
+        self.assertEqual(
+            dict(self.client.list_files([self.infohash])), # type: ignore
+            {self.infohash: ['Example Pack/001.cbz'], 'b' * 40: None}
+        )
+        self.assertEqual(
+            self.get_calls('torrent_get')[-1]['ids'], [self.infohash]
+        )
 
     def test_shutdown_leaves_client_running(self):
         self.get_status()

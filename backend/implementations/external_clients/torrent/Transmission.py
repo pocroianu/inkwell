@@ -2,7 +2,7 @@
 
 from base64 import b64encode
 from random import randint
-from typing import Any, Collection, Dict, Tuple, Union
+from typing import Any, Collection, Dict, Iterator, List, Sequence, Tuple, Union
 
 from requests import Response
 from requests.exceptions import RequestException
@@ -11,11 +11,11 @@ from backend.base.custom_exceptions import ClientNotWorking, CredentialInvalid
 from backend.base.definitions import (BrokenClientReason, DownloadState,
                                       DownloadType,
                                       ExternalClientField as ECF)
-from backend.base.helpers import Session
+from backend.base.helpers import Session, batched
 from backend.base.logging import LOGGER
 from backend.implementations.external_client_manager import (
-    BaseTorrentClient, ClientTorrent, ExternalClients, filename_magnet_link,
-    join_client_path)
+    FILES_BATCH_SIZE, BaseTorrentClient, ClientTorrent, ExternalClients,
+    filename_magnet_link, join_client_path)
 
 LOCAL_ERROR = 3
 "The error code of a torrent when there's a problem with its files"
@@ -247,10 +247,28 @@ class Transmission(BaseTorrentClient):
                 'size': int(torrent.get("total_size", 0)),
                 'progress': round(progress * 100.0, 2),
                 'speed': speed,
-                'storage': storage
+                'storage': storage,
+                'folder': torrent.get("download_dir") or None
             }
 
         return result
+
+    def list_files(
+        self,
+        torrent_ids: Sequence[str]
+    ) -> Iterator[Tuple[str, Union[List[str], None]]]:
+        for batch in batched(torrent_ids, FILES_BATCH_SIZE):
+            for torrent in self.__get_result("torrent_get", {
+                "fields": ["hash_string", "files"],
+                "ids": batch
+            }).get("torrents", []):
+                files = None
+                try:
+                    files = [str(file["name"]) for file in torrent["files"]]
+                except (KeyError, TypeError):
+                    pass
+                yield torrent["hash_string"], files
+        return
 
     def add_download(
         self,

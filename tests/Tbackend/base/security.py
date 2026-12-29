@@ -147,6 +147,37 @@ class RateLimiterTests(TestCase):
             # Never locked out for long
             self.assertLessEqual(limiter.register_attempt('198.51.100.1'), 1)
 
+    def test_new_address_during_attack(self):
+        """An attack from some addresses doesn't use up all attempts"""
+        limiter = LoginRateLimiter()
+        with patch('backend.base.security.monotonic') as now:
+            for tick in range(600):
+                now.return_value = 1000.0 + tick / 10
+                for i in range(12):
+                    limiter.register_attempt(f'192.0.2.{i}', f'{tick}-{i}')
+                if tick in (300, 310, 320):
+                    # Typed wrong a few times
+                    self.assertEqual(
+                        limiter.register_attempt('198.51.100.1', 'owner'), 0
+                    )
+            self.assertLessEqual(
+                sum(map(len, limiter._address_attempts.values())), 63
+            )
+
+    def test_attack_from_huge_amount_of_addresses(self):
+        limiter = LoginRateLimiter()
+        with patch('backend.base.security.monotonic') as now:
+            allowed = 0
+            for second in range(100):
+                for part in range(10):
+                    now.return_value = 1000.0 + second + part / 10
+                    allowed += sum(
+                        not limiter.register_attempt(f'2001:db8:{second}:{i}::')
+                        for i in range(part * 50, part * 50 + 50)
+                    )
+        self.assertLessEqual(allowed, 100 + 5 * 100)
+        self.assertLessEqual(len(limiter._address_attempts), 1024)
+
     def test_device_token(self):
         token = create_device_token('hash')
         self.assertEqual(get_device_id(token, 'hash'), token.split('.')[0])

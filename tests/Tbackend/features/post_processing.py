@@ -1,20 +1,24 @@
 from base64 import b64decode
 from io import BytesIO
-from os import mkdir, stat, walk
-from os.path import exists, getsize, join
+from os import mkdir, stat, symlink, walk
+from os.path import basename, dirname, exists, getsize, islink, join
+from sqlite3 import OperationalError
 from types import SimpleNamespace
 from unittest import skipUnless
 from unittest.mock import patch
 from zipfile import ZipFile
 
-from backend.base.archives import is_archive_tool_installed
-from backend.base.definitions import (DownloadClientIdentifier, DownloadState,
-                                      SpecialVersion, StatusType)
+from backend.base.archives import is_archive_tool_installed, is_rar_intact
+from backend.base.definitions import (Constants, DownloadClientIdentifier,
+                                      DownloadState, SpecialVersion,
+                                      StatusType)
 from backend.features.post_processing import (PostProcessor,
                                               PostProcessorExternalComplete,
                                               PostProcessorExternalCopySeeding)
+from backend.implementations import pack_import
 from backend.internals.db import commit, get_db
 from backend.internals.status import StatusHandlers
+from tests.Tbackend.base.archives import RAR5
 from tests.Tbackend.library_env import LibraryTestCase, comic
 
 # Folder 'Sub [x] é' with 'Invincible 001 (2003).cbz' up to and including 003
@@ -539,6 +543,110 @@ class selecting(DownloadTestCase):
         ).seeding()
         self.assertEqual(self.downloaded(volume_id), ['1'])
         self.assertEqual(len(self.library(volume_id)), 1)
+
+
+class importing_from_unreliable_sources(DownloadTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.volume_id = self.add_volume('Invincible', 2003, [1, 2])
+        self.pack = self.make_folder_pack({'Invincible 002 (2003).cbz': None})
+        self.secret = self.write(join(self.dir, 'secret', 'x.cbz'))
+        return
+
+    def grab(self, source):
+        PostProcessorExternalCopySeeding(
+            self.make_download(source, self.volume_id)
+        ).seeding()
+        return self.history()[-1]
+
+    def test_link_to_file_outside(self):
+        symlink(self.secret, join(self.pack, 'Invincible 001 (2003).cbz'))
+        symlink('nowhere', join(self.pack, 'Invincible 003 (2003).cbz'))
+        self.assertEqual(self.grab(self.pack), 1)
+        self.assertEqual(self.downloaded(self.volume_id), ['2'])
+
+    def test_link_to_file_inside(self):
+        self.write(join(self.pack, 'files', '1.cbz'), comic(12))
+        symlink(
+            join('files', '1.cbz'),
+            join(self.pack, 'Invincible 001 (2003).cbz')
+        )
+        self.assertEqual(self.grab(self.pack), 1)
+        self.assertEqual(self.downloaded(self.volume_id), ['1', '2'])
+        for file in self.library(self.volume_id):
+            self.assertFalse(islink(join(self.root, 'Volume Invincible', file)))
+
+    def test_link_to_folder(self):
+        "To somewhere else, and ones that would never end"
+        self.write(join(self.dir, 'secret', 'Invincible 001 (2003).cbz'))
+        symlink(join(self.dir, 'secret'), join(self.pack, 'a'))
+        symlink('.', join(self.pack, 'b'))
+        symlink('..', join(self.pack, 'c'))
+        symlink(self.pack, join(self.pack, 'd'))
+        self.assertEqual(self.grab(self.pack), 1)
+        self.assertEqual(self.downloaded(self.volume_id), ['2'])
+
+    def test_download_is_link(self):
+        for target in (self.secret, dirname(self.secret)):
+            source = join(self.dir, 'torrents', basename(target))
+            symlink(target, source)
+            self.assertEqual(self.grab(source), 0)
+            self.assertEqual(self.library(self.volume_id), [])
+
+        # For example a folder with a nicer name next to it
+        source = join(self.dir, 'torrents', 'Invincible')
+        symlink('Invincible Pack', source)
+        self.assertEqual(self.grab(source), 1)
+
+    def test_database_locked_while_registering(self):
+        self.write(join(self.pack, 'Invincible 001 (2003).cbz'))
+        real_scan_files = pack_import.scan_files
+        for failures, result in ((1000, 0), (2, 1)):
+            remaining = iter(range(failures))
+
+            def scan_files(*args, **kwargs):
+                if next(remaining, None) is not None:
+                    raise OperationalError('database is locked')
+                return real_scan_files(*args, **kwargs)
+
+            with self.subTest(failures=failures), \
+                    patch.object(pack_import, 'scan_files', scan_files), \
+                    patch.object(Constants, 'DB_FAILURE_DELAY', 0.0):
+                self.assertEqual(self.grab(self.pack), result)
+                # Nothing left behind, so nothing is there twice afterwards
+                self.assertEqual(
+                    len(self.library(self.volume_id)), 2 * result
+                )
+        self.assertEqual(self.downloaded(self.volume_id), ['1', '2'])
+
+    @skipUnless(is_archive_tool_installed(), 'bsdtar is needed')
+    def test_damaged_rar_never_replaces(self):
+        issue_id = self.issue_ids(self.volume_id)['1']
+
+        def grab(content):
+            source = self.write(join(self.dir, 'torrents', 'a.cbr'), content)
+            PostProcessorExternalCopySeeding(self.make_download(
+                source, self.volume_id, issue_id=issue_id
+            )).seeding()
+            return self.library(self.volume_id)
+
+        def read():
+            path = join(self.root, 'Volume Invincible', 'The Download.cbr')
+            with open(path, 'rb') as f:
+                return f.read()
+
+        good = b64decode(RAR5)
+        self.assertEqual(grab(good), ['The Download.cbr'])
+        for number, damaged in enumerate((
+            good[:200], good.replace(b'page one', b'XXXXXXXX')
+        ), 1):
+            # Both are kept, as it could also be something the tool can't read
+            self.assertIn(f'The Download ({number}).cbr', grab(damaged))
+            self.assertEqual(read(), good)
+
+        self.assertTrue(is_rar_intact(
+            self.write(join(self.dir, 'x.cbr'), good)
+        ))
 
 
 class direct_downloads(DownloadTestCase):

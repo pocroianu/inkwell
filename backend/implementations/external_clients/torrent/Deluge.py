@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 
 from base64 import b64encode
-from typing import Any, Collection, Dict, List, Tuple, Union
+from typing import Any, Collection, Dict, Iterator, List, Sequence, Tuple, Union
 
 from requests import Response
 from requests.exceptions import RequestException
@@ -10,11 +10,11 @@ from backend.base.custom_exceptions import ClientNotWorking, CredentialInvalid
 from backend.base.definitions import (BrokenClientReason, DownloadState,
                                       DownloadType,
                                       ExternalClientField as ECF)
-from backend.base.helpers import Session
+from backend.base.helpers import Session, batched
 from backend.base.logging import LOGGER
 from backend.implementations.external_client_manager import (
-    BaseTorrentClient, ClientTorrent, ExternalClients, filename_magnet_link,
-    join_client_path)
+    FILES_BATCH_SIZE, BaseTorrentClient, ClientTorrent, ExternalClients,
+    filename_magnet_link, join_client_path)
 from backend.implementations.torrent_file import (get_magnet_infohash,
                                                   parse_torrent)
 
@@ -24,6 +24,9 @@ from backend.implementations.torrent_file import (get_magnet_infohash,
     (ECF.TITLE, ECF.ENABLED, ECF.BASE_URL, ECF.PASSWORD)
 )
 class Deluge(BaseTorrentClient):
+    # The name of the torrent stays the same when its files are renamed
+    IS_STORAGE_CERTAIN = False
+
     state_mapping = {
         'Queued': DownloadState.QUEUED_STATE,
         'Paused': DownloadState.PAUSED_STATE,
@@ -172,10 +175,37 @@ class Deluge(BaseTorrentClient):
                 'size': int(torrent.get('total_size', 0)),
                 'progress': round(float(torrent.get('progress', 0)), 2),
                 'speed': speed,
-                'storage': storage
+                'storage': storage,
+                'folder': torrent.get('download_location') or None
             }
 
         return result
+
+    def list_files(
+        self,
+        torrent_ids: Sequence[str]
+    ) -> Iterator[Tuple[str, Union[List[str], None]]]:
+        for batch in batched(torrent_ids, FILES_BATCH_SIZE):
+            torrents = self.__api_request(
+                self._get_session(), self._base_url,
+                method='core.get_torrents_status',
+                params=[{'id': batch}, ['files']]
+            )
+            if not isinstance(torrents, dict):
+                # Session could've been expired
+                self._ssn = None
+                raise ClientNotWorking(
+                    BrokenClientReason.FAILED_PROCESSING_RESPONSE
+                )
+
+            for torrent_id, torrent in torrents.items():
+                files = None
+                try:
+                    files = [str(file['path']) for file in torrent['files']]
+                except (KeyError, TypeError):
+                    pass
+                yield torrent_id, files
+        return
 
     def add_download(
         self,

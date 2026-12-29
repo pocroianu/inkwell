@@ -66,7 +66,10 @@ def get_about_data() -> Dict[str, Any]:
     return {
         "version": get_version_from_pyproject(folder_path("pyproject.toml")),
         "python_version": get_python_version(),
-        "database_version": DatabaseMigrationHandler.latest_db_version(),
+        "database_version": (
+            f"{DatabaseMigrationHandler.latest_db_version()} "
+            f"(Inkwell {DatabaseMigrationHandler.latest_inkwell_db_version()})"
+        ),
         "database_location": DBConnection.default_file,
         "data_folder": folder_path(),
         "os": System.os_type.value,
@@ -127,7 +130,7 @@ class PublicSettingsValues:
     extract_issue_ranges: bool = False
     format_preference: CommaList = field(default_factory=lambda: CommaList(''))
 
-    download_folder: str = folder_path('temp_downloads')
+    download_folder: str = force_suffix(folder_path('temp_downloads'))
     concurrent_direct_downloads: int = 1
     failing_download_timeout: int = 0
     seeding_handling: SeedingHandling = SeedingHandling.COPY
@@ -182,6 +185,8 @@ class PublicSettingsValues:
 class SettingsValues(PublicSettingsValues):
     """All settings including privates"""
     database_version: int = DatabaseMigrationHandler.latest_db_version()
+    inkwell_database_version: int = \
+        DatabaseMigrationHandler.latest_inkwell_db_version()
     auth_salt: bytes = token_bytes()
 
     last_rss_sync: int = round(time()) - 86400

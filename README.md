@@ -43,6 +43,8 @@ right away: whoever gets there first can. Then:
 2. **Settings → Media Management**: add a root folder, such as `/comics`.
 3. **Settings → Indexers** and **Download Clients**: add your indexers and torrent client.
    If the client sees the download folder at another path, add a remote mapping.
+   For Prowlarr and other Torznab indexers, use the address that is also in their download links:
+   Inkwell only fetches from an internal address if it's the one of the indexer.
 
 | Variable | Purpose |
 | --- | --- |
@@ -57,6 +59,9 @@ Stop Kapowarr, make a backup, and mount its database folder at `/app/db`. On the
 start Inkwell copies `Kapowarr.db` to `Inkwell.db` and upgrades the copy. The original
 file isn't changed, so you can go back. If there was no password you're asked to set one,
 which also replaces the API key unless you choose otherwise.
+
+This works up to database version 53 of Kapowarr (shown on its about page). Inkwell refuses to
+start on a newer one, and on a database of a newer Inkwell, without changing the file.
 
 ## Development
 

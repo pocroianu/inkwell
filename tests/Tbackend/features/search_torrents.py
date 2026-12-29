@@ -363,6 +363,26 @@ class malformed_items(TorznabTestCase):
                     self.assertEqual(len(results), 2)
                     self.assertEqual({r['size'] for r in results}, {-1, 10})
 
+    def test_long_titles(self):
+        """Regexes for the title take extremely long for a lot of whitespace"""
+        for filler in (' ' * 30000, '\n\t' * 15000, 'by ' * 10000,
+                       '[' * 30000):
+            with self.subTest(filler=filler[:3]):
+                self.items = [
+                    build_item(f'Example Comics #2 {filler}(1939)', 2),
+                    build_item('Example Comics #3 (1939)', 3, extra=(
+                        '<torznab:attr name="booktitle" '
+                        f'value="Example{filler}Comics" />'
+                    )),
+                    self.good
+                ]
+                start = monotonic()
+                results = self.discover()
+                self.assertLess(monotonic() - start, 3)
+                self.assertGreaterEqual(len(results), 2)
+                for result in results:
+                    self.assertLessEqual(len(result['display_title']), 500)
+
     def test_dates(self):
         self.items = [
             build_item('Example Comics #2 (1939)', 2, date='nonsense'),

@@ -10,8 +10,8 @@ from os.path import basename, dirname, splitext
 from re import IGNORECASE, compile
 from sqlite3 import IntegrityError
 from time import time
-from typing import (Any, Collection, Dict, List, Mapping, Sequence, Tuple,
-                    Type, TypedDict, TypeVar, Union, cast)
+from typing import (Any, Collection, Dict, Iterator, List, Mapping, Sequence,
+                    Tuple, Type, TypedDict, TypeVar, Union, cast)
 
 import backend.implementations.external_clients as ec
 from backend.base.custom_exceptions import (ClientNotWorking,
@@ -34,6 +34,9 @@ from backend.internals.settings import Settings
 ECF = ExternalClientField
 filename_magnet_link = compile(r'(?<=&dn=).*?(?=&)', IGNORECASE)
 
+
+FILES_BATCH_SIZE = 50
+"The amount of torrents to ask the files of in one request"
 
 SECRET_FIELDS = (ECF.PASSWORD.value, ECF.API_TOKEN.value)
 
@@ -267,6 +270,12 @@ class ClientTorrent(TypedDict):
     it's in. `None` if the torrent doesn't have its own file/folder.
     """
 
+    folder: Union[str, None]
+    """
+    The path to the folder that the files of the torrent are in, which could be
+    shared with other torrents. What `list_files()` gives is relative to it.
+    """
+
 
 def join_client_path(folder: str, name: str) -> str:
     """Join two parts of a path on the system of an external client, which could
@@ -291,6 +300,12 @@ class BaseTorrentClient(BaseExternalClient):
     Clients could need some time before showing an added torrent, or all of them
     after a restart. A torrent is only seen as removed after it was missing for
     this long, not counting the time that the client wasn't working.
+    """
+
+    IS_STORAGE_CERTAIN = True
+    """
+    Whether everything of a torrent is always in the file/folder that the client
+    reports. If not, files could be renamed to something outside of it.
     """
 
     MAX_LISTING_GAP = 120.0 # seconds
@@ -325,6 +340,28 @@ class BaseTorrentClient(BaseExternalClient):
 
         Returns:
             Dict[str, ClientTorrent]: The torrent IDs mapped to their data.
+        """
+        ...
+
+    @abstractmethod
+    def list_files(
+        self,
+        torrent_ids: Sequence[str]
+    ) -> Iterator[Tuple[str, Union[List[str], None]]]:
+        """Get the files of torrents, including any renames that the user did in
+        the client. Only makes a request when the next result is needed.
+
+        Args:
+            torrent_ids (Sequence[str]): The IDs of the torrents.
+
+        Raises:
+            ClientNotWorking: Can't connect to client.
+            CredentialInvalid: Credentials are invalid.
+
+        Yields:
+            Iterator[Tuple[str, Union[List[str], None]]]: The torrent ID with
+                the paths relative to the folder of the torrent, or `None` if
+                the client can't tell. Torrents that are gone are left out.
         """
         ...
 
@@ -435,21 +472,17 @@ class BaseTorrentClient(BaseExternalClient):
                 return torrent_id
         return None
 
-    def get_storage_paths(self) -> List[Union[str, None]]:
-        """Get the paths to the files and folders of all torrents in the client.
+    def get_all_torrents(self) -> Dict[str, ClientTorrent]:
+        """Get all torrents in the client, also the ones that aren't ours.
 
         Raises:
             ClientNotWorking: Can't connect to client.
             CredentialInvalid: Credentials are invalid.
 
         Returns:
-            List[Union[str, None]]: The paths, how the client sees them. It's
-                `None` for a torrent of which the path isn't known.
+            Dict[str, ClientTorrent]: The torrent IDs mapped to their data.
         """
-        return [
-            t['storage']
-            for t in self._list_torrents(None).values()
-        ]
+        return self._list_torrents(None)
 
     def get_download(
         self,

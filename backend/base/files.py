@@ -9,8 +9,8 @@ from collections import deque
 from ctypes import wintypes
 from datetime import datetime
 from os import chmod, listdir, makedirs, remove, scandir, stat, utime
-from os.path import (abspath, basename, commonpath, dirname, isdir,
-                     isfile, join, relpath, samefile, sep, splitext)
+from os.path import (abspath, basename, commonpath, dirname, exists, isdir,
+                     isfile, join, realpath, relpath, samefile, sep, splitext)
 from shutil import chown, copy2, copytree, move, rmtree
 from stat import S_IMODE
 from typing import Collection, Dict, Iterable, List, Sequence, Union
@@ -58,7 +58,25 @@ def list_folders(base_folder: str) -> List[str]:
     return folders
 
 
-def list_files(folder: str, ext: Iterable[str] = []) -> List[str]:
+def is_link_inside(path: str, folder: str) -> bool:
+    """Whether what a link points to exists and is inside of a folder.
+
+    Args:
+        path (str): The path to the link.
+        folder (str): The folder, without any links in its path.
+
+    Returns:
+        bool: Whether that is the case.
+    """
+    target = realpath(path)
+    return exists(target) and folder_is_inside_folder(folder, target)
+
+
+def list_files(
+    folder: str,
+    ext: Iterable[str] = [],
+    is_untrusted: bool = False
+) -> List[str]:
     """List all files in a folder recursively with absolute paths. Hidden files
     (files starting with `.`) are ignored.
 
@@ -69,17 +87,27 @@ def list_files(folder: str, ext: Iterable[str] = []) -> List[str]:
             Dot-prefix optional. Keep empty to allow all extensions.
             Defaults to [].
 
+        is_untrusted (bool, optional): The folder is made by someone else, so
+            don't follow links to folders and to files outside of the folder.
+            Defaults to False.
+
     Returns:
         List[str]: The absolute paths of the files in the folder.
     """
     files: List[str] = []
     to_dos = deque((folder,))
     ext = {force_prefix(e.lower(), '.') for e in ext}
+    real_folder = realpath(folder)
 
     while to_dos:
         to_do = to_dos.popleft()
         for f in scandir(to_do):
-            if f.is_dir():
+            if is_untrusted and f.is_symlink() and (
+                isdir(f.path) or not is_link_inside(f.path, real_folder)
+            ):
+                LOGGER.warning('Ignoring link in download: %s', f.path)
+
+            elif f.is_dir():
                 to_dos.append(f.path)
 
             elif (

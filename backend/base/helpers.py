@@ -8,17 +8,19 @@ from __future__ import annotations
 
 from asyncio import sleep
 from base64 import urlsafe_b64decode, urlsafe_b64encode
+from contextlib import contextmanager
 from datetime import datetime
 from functools import lru_cache
 from hashlib import pbkdf2_hmac, sha256
 from hmac import compare_digest
+from math import ceil
 from multiprocessing.pool import Pool
 from os import cpu_count, environ, sep
 from os.path import basename, dirname, exists, isfile, join
 from re import compile
 from secrets import token_bytes
 from sys import base_exec_prefix, executable, maxsize, platform, version_info
-from threading import current_thread
+from threading import current_thread, local
 from typing import (TYPE_CHECKING, Any, Callable, Collection, Dict, Iterable,
                     Iterator, List, Mapping, Sequence, Tuple, Union)
 from unicodedata import normalize
@@ -1266,6 +1268,27 @@ def init_urllib_retry(
         )
 
 
+_quick_requests = local()
+
+
+@contextmanager
+def quick_requests(timeout: int) -> Iterator[None]:
+    """Everything that the current thread requests using `Session` inside of this
+    context gets only one attempt with a short timeout. For when it's better to
+    have no answer than to wait long for it.
+
+    Args:
+        timeout (int): The timeout in seconds.
+    """
+    previous = getattr(_quick_requests, 'timeout', None)
+    _quick_requests.timeout = timeout
+    try:
+        yield
+    finally:
+        _quick_requests.timeout = previous
+    return
+
+
 class Session(RSession):
     """
     Inherits from `requests.Session`. Adds retries, sets user agent and handles
@@ -1274,6 +1297,8 @@ class Session(RSession):
     Either returns response as expected, raises `requests.exceptions.RetryError`
     or any other `requests.exceptions.RequestException`.
     """
+
+    __single_try_prefix = "single-try://"
 
     def __init__(self, retry: bool = True) -> None:
         from backend.implementations.flaresolverr import FlareSolverr
@@ -1291,10 +1316,16 @@ class Session(RSession):
             )
             self.mount("http://", HTTPAdapter(max_retries=retries))
             self.mount("https://", HTTPAdapter(max_retries=retries))
+        self.mount(self.__single_try_prefix, HTTPAdapter())
 
         self.headers.update({"User-Agent": Constants.DEFAULT_USERAGENT})
 
         return
+
+    def get_adapter(self, url: Union[str, bytes]) -> Any:
+        if getattr(_quick_requests, 'timeout', None) is not None:
+            url = self.__single_try_prefix
+        return super().get_adapter(url)
 
     def request( # type: ignore
         self,
@@ -1310,6 +1341,10 @@ class Session(RSession):
         stream=None, verify=None,
         cert=None, json=None
     ):
+        quick_timeout = getattr(_quick_requests, 'timeout', None)
+        if quick_timeout is not None:
+            timeout = min(timeout or quick_timeout, quick_timeout)
+
         ua, cf_cookie = self.fs.get_ua_cookies(url)
         self.headers.update({"User-Agent": ua})
         self.cookies.update({"cf_clearance": cf_cookie})
@@ -1677,6 +1712,42 @@ def _pool_starmap_func(func, *args):
         return func(*args)
 
 
+def _read_cgroup_values(*path: str) -> List[str]:
+    try:
+        with open(join(sep, 'sys', 'fs', 'cgroup', *path), 'r') as f:
+            return f.read().split()
+    except (OSError, ValueError):
+        # Not on Linux, not limited or a different version of cgroups
+        return []
+
+
+def get_max_processes() -> int:
+    """Get the maximum amount of processes that a pool should have. Every process
+    needs quite some memory, so a system with a lot of cores doesn't get more.
+    The limits of the container are taken into account.
+
+    Returns:
+        int: The amount, which is at least one.
+    """
+    result = min(cpu_count() or 1, Constants.MAX_POOL_PROCESSES)
+
+    cpu_limit = _read_cgroup_values('cpu.max')
+    if len(cpu_limit) == 2 and all(v.isdigit() for v in cpu_limit):
+        quota, period = map(int, cpu_limit)
+        if period:
+            result = min(result, ceil(quota / period))
+
+    for path in (('memory.max',), ('memory', 'memory.limit_in_bytes')):
+        memory_limit = _read_cgroup_values(*path)
+        if len(memory_limit) == 1 and memory_limit[0].isdigit():
+            result = min(
+                result,
+                int(memory_limit[0]) // Constants.MEMORY_PER_POOL_PROCESS
+            )
+
+    return max(result, 1)
+
+
 class PortablePool(Pool):
     """
     A multiprocessing pool where the processes run in a proper environment.
@@ -1689,17 +1760,16 @@ class PortablePool(Pool):
 
         Args:
             max_processes (Union[int, None], optional): The amount of processes
-                that the pool should manage. Given value is limited to CPU count.
-                Give `None` for default, which is CPU count.
+                that the pool should manage. Given value is limited to
+                `get_max_processes()`. Give `None` for that amount.
                 Defaults to None.
         """
         from backend.internals.db import DBConnection
         from backend.internals.server import WebSocket
 
-        if max_processes is None:
-            processes = None
-        else:
-            processes = min(cpu_count() or 1, max_processes)
+        processes = get_max_processes()
+        if max_processes is not None:
+            processes = min(processes, max_processes)
 
         log_level = LOGGER.root.level
         log_filepath = get_log_filepath()

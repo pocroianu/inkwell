@@ -16,8 +16,8 @@ from backend.base.definitions import (BrokenClientReason, DownloadType,
 from backend.base.file_extraction import extract_filename_data
 from backend.base.helpers import AsyncSession, CommaList, Session
 from backend.implementations.indexer_client_manager import (
-    BaseIndexerClient, IndexerClients, parse_feed_date, parse_feed_number,
-    process_quietly)
+    BaseIndexerClient, IndexerClients, clean_feed_title, parse_feed_date,
+    parse_feed_number, process_quietly)
 
 PAGE_SIZE = 100
 
@@ -55,7 +55,7 @@ class NewznabIndexer(BaseIndexerClient):
         }
 
         # Title
-        title = item.findtext("title")
+        title = clean_feed_title(item.findtext("title"))
         if not title:
             return None
 

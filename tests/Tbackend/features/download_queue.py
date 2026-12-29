@@ -9,10 +9,12 @@ from threading import Event, current_thread
 from typing import Any, Dict, List, Union
 from unittest.mock import patch
 
+from requests import ConnectionError as RequestsConnectionError
+
 from backend.base.custom_exceptions import (ClientNotWorking,
                                             EnqueuingDownloadFailure)
-from backend.base.definitions import (BrokenClientReason, DownloadService,
-                                      DownloadState,
+from backend.base.definitions import (BrokenClientReason, Constants,
+                                      DownloadService, DownloadState,
                                       EnqueuingDownloadFailureReason as EDFR)
 from backend.features.download_queue import DownloadHandler
 from backend.implementations.blocklist import (blocklist_contains,
@@ -22,6 +24,9 @@ from backend.implementations.download_clients.DDL import DDLDownload
 from backend.implementations.download_clients.Torrent import TorrentDownload
 from backend.implementations.external_client_manager import (
     BaseTorrentClient, ExternalClients)
+from backend.implementations.indexer_clients.torrent.Torznab import \
+    TorznabIndexer
+from backend.implementations.remote_mapping import RemoteMappings
 from backend.implementations.torrent_file import parse_torrent, public_links
 from backend.internals.db import commit, get_db
 from backend.internals.server import AddedToQueueEvent
@@ -338,7 +343,13 @@ class keeping_torrents_seeding(QueueTestCase):
             'content_path': '/remote', 'save_path': '/remote/'
         })
         client = ExternalClients.get_all_torrent_clients()[0]
-        self.assertEqual(client.get_storage_paths(), [None])
+        for key in ('save_path', 'download_path'):
+            self.client.torrents[self.infohash].update({
+                'save_path': '/elsewhere', key: '/remote/'
+            })
+            torrent = client.get_all_torrents()[self.infohash]
+            self.assertIsNone(torrent['storage'])
+            self.assertEqual(torrent['folder'], '/remote/')
 
     def test_torrent_inside_volume_folder(self):
         """Importing would first delete the 'old' file: the torrent itself."""
@@ -759,6 +770,23 @@ class adding_to_client(QueueTestCase):
         self.assertEqual(len(self.client.add_requests), 1)
         self.assert_torrent_untouched()
 
+    def test_mapped_download_folder(self):
+        """Also when the folder is stored without a slash at the end, like the
+        default value was."""
+        RemoteMappings.add(1, '/data/torrents', self.download_folder)
+        for folder in (self.download_folder, self.download_folder + '/'):
+            with self.subTest(folder=folder):
+                self.settings._Settings__store({'download_folder': folder})
+                self.client.torrents.clear()
+                self.grab()
+                self.wait_for(lambda: self.client.add_requests)
+                self.assertIn(
+                    b'name="savepath"\r\n\r\n/data/torrents/\r\n',
+                    self.client.add_requests[-1]
+                )
+                self.stop_queue()
+                self.client.requests.clear()
+
     def test_same_release_twice(self):
         self.assertEqual(len(self.grab()), 1)
         self.assertEqual(self.grab(), [])
@@ -943,6 +971,110 @@ class direct_downloads(QueueTestCase):
         self.assert_torrent_file_untouched()
 
 
+    def run_two(self) -> None:
+        "The first one is expected to fail, the second one to be imported"
+        self.assertEqual(
+            self.settings.sv.concurrent_direct_downloads, 1
+        )
+        first, second = self.make_download(), self.make_download()
+        self.queue(first)
+        self.queue(second)
+        self.fail_for(first)
+        self.handler._process_queue()
+        self.wait_for(lambda: not self.handler.queue)
+        return
+
+    def fail_for(self, download: BaseDirectDownload) -> None:
+        self.failing_thread = f'DownloadThread-{download.id}'
+        return
+
+    def should_fail(self) -> bool:
+        return current_thread().name == self.failing_thread
+
+    def test_unreachable_host(self):
+        """It should not stay in the queue, blocking the next one."""
+        self.content = comic(30)
+        real_fetch = DDLDownload._fetch_pure_link
+
+        def fetch(download, *args, **kwargs):
+            if self.should_fail():
+                raise RequestsConnectionError
+            return real_fetch(download, *args, **kwargs)
+
+        self.failing_thread = ''
+        with patch.object(DDLDownload, '_fetch_pure_link', fetch):
+            self.run_two()
+        self.assert_done()
+        self.assertEqual(self.history(), [False, True])
+        self.assert_imported()
+        self.assert_torrent_file_untouched()
+
+    def test_database_locked(self):
+        import backend.features.download_queue as dq
+        import backend.features.post_processing as pp
+        self.content = comic(30)
+        real_get_db = pp.get_db
+
+        # Sometimes and permanently
+        for max_failures, rows, history in (
+            (2, 0, [False, True]), (1000, 1, [True])
+        ):
+            with self.subTest(max_failures=max_failures):
+                failures: List[int] = []
+
+                def get_db_or_fail(*args, **kwargs):
+                    if self.should_fail() and len(failures) < max_failures:
+                        failures.append(1)
+                        raise OperationalError('database is locked')
+                    return real_get_db(*args, **kwargs)
+
+                self.failing_thread = ''
+                with patch.object(pp, 'get_db', get_db_or_fail), \
+                        patch.object(dq, 'get_db', get_db_or_fail), \
+                        patch.object(Constants, 'DB_FAILURE_DELAY', 0.01):
+                    self.run_two()
+                # Tried again after a restart
+                self.assertEqual(len(self.rows()), rows)
+                self.assertEqual(self.history(), history)
+                self.assert_torrent_file_untouched()
+                get_db().execute("DELETE FROM download_history;")
+
+    def test_removing_when_thread_is_dead(self):
+        for state in (
+            DownloadState.DOWNLOADING_STATE, DownloadState.IMPORTING_STATE,
+            DownloadState.FAILED_STATE
+        ):
+            with self.subTest(state=state):
+                download = self.make_download()
+                self.queue(download)
+                download.state = state
+                self.handler.remove(download.id)
+                self.assert_done()
+
+    def test_leftovers_of_crash(self):
+        leftover = join(
+            self.download_folder, '.inkwell-download-' + 'a' * 32
+        )
+        others = [
+            join(self.download_folder, name)
+            for name in ('.inkwell-download-other', 'Example', '.hidden')
+        ]
+        for folder in (leftover, *others):
+            makedirs(folder)
+        linked = join(self.download_folder, '.inkwell-download-' + 'b' * 32)
+        symlink(others[1], linked)
+
+        self.content = comic(30)
+        self.queue(self.make_download())
+        self.handler.queue.clear()
+        self.handler.load_downloads().join(10)
+        self.wait_until_done()
+        self.assert_imported()
+        self.assertFalse(exists(leftover))
+        for path in (*others, linked, self.torrent_file):
+            self.assertTrue(exists(path), path)
+
+
 class magnet_links(QueueTestCase):
     "Any use of `Magnet2Torrent` fails these tests, except when it's patched"
 
@@ -969,10 +1101,29 @@ class magnet_links(QueueTestCase):
         self.assert_refused(self.magnet)
         self.assert_refused('magnet:?xt=urn:btih:' + 'a' * 40)
 
+    def test_link_not_on_indexer(self):
+        """Can be tried again directly after changing the URL"""
+        link = self.indexer.url + '/1/download?apikey=example'
+        with patch.object(TorznabIndexer, 'get_indexer_data') as data:
+            data.return_value = {'url': 'http://127.0.0.1:9'}
+            with self.assertRaises(EnqueuingDownloadFailure) as cm:
+                self.grab_link(link)
+            self.assertEqual(cm.exception.reason, EDFR.LINK_NOT_ON_INDEXER)
+            self.assertEqual(self.indexer.requests, [])
+
+            self.torrent_reply = (302, {'Location': self.magnet}, b'')
+            data.return_value = {'url': self.indexer.url}
+            with self.assertRaises(EnqueuingDownloadFailure) as cm:
+                self.grab_link(link)
+            self.assertEqual(cm.exception.reason, EDFR.MAGNET_NOT_PUBLIC)
+
     def test_redirect_to_magnet(self):
         self.torrent_reply = (302, {'Location': self.magnet}, b'')
         link = self.indexer.url + '/dl?apikey=example'
-        self.assert_refused(link)
+        with self.assertLogs('Inkwell', 'WARNING') as logs:
+            self.assert_refused(link)
+        # Say what the indexer has to report
+        self.assertIn('type="public"', '\n'.join(logs.output))
         self.assertEqual(len(self.indexer.requests), 1)
 
         # Known after searching (again)

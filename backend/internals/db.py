@@ -10,13 +10,15 @@ from os import remove, replace
 from os.path import dirname, exists, isdir, join
 from pathlib import Path
 from shutil import copystat
-from sqlite3 import (PARSE_DECLTYPES, Connection, Cursor, ProgrammingError,
-                     Row, connect, register_adapter, register_converter)
+from sqlite3 import (PARSE_DECLTYPES, Connection, Cursor, DatabaseError,
+                     ProgrammingError, Row, connect, register_adapter,
+                     register_converter)
 from threading import current_thread
 from typing import Any, Dict, Iterable, Iterator, List, Type, Union
 
 from flask import g
 
+from backend.base.custom_exceptions import DatabaseTooNew
 from backend.base.definitions import (Constants, DateType, DownloadType,
                                       FileDate, ProxyType, ReaderLinkMode,
                                       SeedingHandling, SpecialVersion, T)
@@ -238,6 +240,7 @@ def set_db_location(
 
     Raises:
         ValueError: Value of `db_folder` exists but is not a folder.
+        DatabaseTooNew: The database is made by a newer version.
     """
     from backend.internals.settings import SettingsValues
 
@@ -253,11 +256,52 @@ def set_db_location(
     LOGGER.debug(f'Setting database location: {db_file_location}')
 
     create_folder(dirname(db_file_location))
+    check_db_version(db_file_location)
     adopt_legacy_db(db_file_location)
 
     DBConnection.default_file = db_file_location
     SettingsValues.db_backup_folder = dirname(db_file_location)
 
+    return
+
+
+def _connect_read_only(db_file: str) -> Connection:
+    return connect(f'{Path(db_file).absolute().as_uri()}?mode=ro', uri=True)
+
+
+def check_db_version(db_file: str) -> None:
+    """Check that a database isn't made by a newer version than this one, as
+    using it could damage it. The database is not changed.
+
+    Args:
+        db_file (str): The filepath of the database, which might not exist.
+
+    Raises:
+        DatabaseTooNew: The database is made by a newer version.
+    """
+    from backend.internals.db_migration import DatabaseMigrationHandler
+
+    if not exists(db_file):
+        return
+
+    connection = _connect_read_only(db_file)
+    try:
+        version, inkwell_version = DatabaseMigrationHandler.get_versions(
+            connection
+        )
+    except DatabaseError:
+        # E.g. still empty
+        return
+    finally:
+        connection.close()
+
+    if DatabaseMigrationHandler.is_too_new(version or 0, inkwell_version):
+        raise DatabaseTooNew(
+            db_file,
+            version or 0, inkwell_version,
+            DatabaseMigrationHandler.latest_db_version(),
+            DatabaseMigrationHandler.latest_inkwell_db_version()
+        )
     return
 
 
@@ -269,6 +313,10 @@ def adopt_legacy_db(db_file: str) -> bool:
     Args:
         db_file (str): The filepath of the Inkwell database.
 
+    Raises:
+        DatabaseTooNew: The Kapowarr database is made by a newer version of
+            Kapowarr than is supported. Nothing is copied.
+
     Returns:
         bool: Whether a Kapowarr database was adopted.
     """
@@ -276,13 +324,15 @@ def adopt_legacy_db(db_file: str) -> bool:
     if exists(db_file) or not exists(legacy_file):
         return False
 
+    check_db_version(legacy_file)
+
     # Online backup API includes content that is still in the WAL file, and
     # the rename makes that an interrupted copy is never used.
     temp_file = db_file + '.adopting'
     if exists(temp_file):
         remove(temp_file)
 
-    source = connect(f'{Path(legacy_file).absolute().as_uri()}?mode=ro', uri=True)
+    source = _connect_read_only(legacy_file)
     target = connect(temp_file)
     try:
         source.backup(target)
@@ -396,6 +446,9 @@ def setup_db() -> None:
     is_first_startup = DatabaseMigrationHandler.is_first_startup()
 
     cursor.executescript(DB_SCHEMA)
+
+    if not is_first_startup:
+        DatabaseMigrationHandler.mark_as_adopted()
 
     settings = Settings()
     settings_values = settings.get_settings()

@@ -43,6 +43,9 @@ MAX_FEED_DIGITS = 18
 MAX_SEARCH_INTERVAL = 3600 # seconds
 "The maximum value of the minimum search interval"
 
+MAX_TITLE_LENGTH = 500
+"The maximum length of the title of a release. The rest is cut off."
+
 
 def _validate_indexer_data(
     data: Mapping[str, Any],
@@ -157,6 +160,20 @@ def _validate_indexer_data(
 
 
 # region Reading Feeds
+def clean_feed_title(title: Union[str, None]) -> str:
+    """Limit the title of an item in a feed to what a title could reasonably be.
+    Extracting data from very long ones, or from ones with a lot of whitespace,
+    takes extremely long.
+
+    Args:
+        title (Union[str, None]): The title, if there is one.
+
+    Returns:
+        str: The title, without repeated whitespace.
+    """
+    return ' '.join((title or '').split())[:MAX_TITLE_LENGTH].strip()
+
+
 def parse_feed_number(value: Union[str, None]) -> Union[int, None]:
     """Get a number from the feed of an indexer.
 

@@ -108,6 +108,7 @@ class FakeQBittorrent(FakeServer):
 
     def __init__(self) -> None:
         self.torrents: Dict[str, Dict[str, Any]] = {}
+        self.files: Dict[str, List[str]] = {}
         self.deleted: List[bytes] = []
         self.add_response: Reply = (200, {}, b'Ok.')
         self.state_when_added = 'downloading'
@@ -121,6 +122,29 @@ class FakeQBittorrent(FakeServer):
             'save_path': '/', 'total_size': 10, 'progress': 1.0, 'dlspeed': 0
         }
         return
+
+    def put_folderless(
+        self,
+        infohash: str,
+        save_path: str,
+        files: Union[List[str], None]
+    ) -> None:
+        """Multiple files directly in a folder that other torrents use too. For
+        no files, the client gives an error."""
+        self.put(infohash, 'stalledUP', save_path)
+        self.torrents[infohash]['save_path'] = save_path
+        self.files.pop(infohash, None)
+        if files is not None:
+            self.files[infohash] = files
+        return
+
+    @property
+    def files_requests(self) -> List[str]:
+        "The torrents of which the files were asked"
+        return [
+            r[1].split('hash=')[1]
+            for r in self.requests if '/torrents/files' in r[1]
+        ]
 
     @property
     def add_requests(self) -> List[bytes]:
@@ -136,6 +160,16 @@ class FakeQBittorrent(FakeServer):
             return 200, {'Content-Type': 'application/json'}, dumps([
                 t for h, t in self.torrents.items()
                 if 'hashes=' not in path or h in path
+            ]).encode()
+        if endpoint == 'torrents/files':
+            infohash = path.split('hash=')[1]
+            if infohash not in self.torrents:
+                return 404, {}, b''
+            if infohash not in self.files:
+                return 500, {}, b''
+            return 200, {'Content-Type': 'application/json'}, dumps([
+                {'index': i, 'name': name, 'size': 10, 'priority': 1}
+                for i, name in enumerate(self.files[infohash])
             ]).encode()
         if endpoint == 'torrents/add':
             if self.add_response[2] == b'Ok.':

@@ -12,18 +12,19 @@ RAR files, nor reading solid RAR4, encrypted and multi-volume archives.
 from __future__ import annotations
 
 from contextlib import contextmanager
-from os import environ, sep, stat, utime
+from os import SEEK_CUR, environ, sep, stat, utime
 from os.path import abspath, dirname, getsize, isfile, join
 from shutil import disk_usage, which
 from stat import S_ISLNK
+from struct import error as struct_error, unpack
 from subprocess import DEVNULL, PIPE, Popen, SubprocessError, run
 from tarfile import TarError, TarInfo, open as tar_open
 from tempfile import TemporaryFile
 from threading import Timer
 from time import time
-from typing import IO, Dict, Iterator, List, Union
+from typing import IO, Dict, Iterator, List, Tuple, Union
 from zipfile import BadZipFile, ZipFile
-from zlib import error as ZlibError
+from zlib import crc32, error as ZlibError
 
 from backend.base.definitions import Constants
 from backend.base.files import (create_folder, folder_is_inside_folder,
@@ -373,6 +374,257 @@ def _extract_rar(archive_file: str, folder: str) -> None:
             ) from error
 
     return
+
+
+class _HeaderReader:
+    "Reads the values in the header of a block in a RAR 5 file"
+
+    def __init__(self, data: bytes) -> None:
+        self.data = data
+        self.position = 0
+        return
+
+    def read(self, size: int) -> bytes:
+        result = self.data[self.position:self.position + size]
+        if len(result) != size:
+            raise ArchiveError("RAR file has an incomplete header")
+        self.position += size
+        return result
+
+    def read_number(self) -> int:
+        "Numbers have a variable length: 7 bits per byte, least significant first"
+        result = 0
+        for index in range(10):
+            byte = self.read(1)[0]
+            result |= (byte & 0x7F) << (7 * index)
+            if not byte & 0x80:
+                return result
+        raise ArchiveError("RAR file has an invalid number")
+
+
+def _parse_rar5_file(
+    header: _HeaderReader,
+    extra_size: int
+) -> Union[Tuple[int, Union[int, None]], None]:
+    """Get the size and checksum out of the header of a file in a RAR 5 file.
+
+    Args:
+        header (_HeaderReader): The header, at the file specific part.
+        extra_size (int): The size of the records at the end of the header.
+
+    Raises:
+        ArchiveError: The file is encrypted.
+
+    Returns:
+        Union[Tuple[int, Union[int, None]], None]: The size and CRC32, if there
+            is one. `None` if it's a folder or link.
+    """
+    flags = header.read_number()
+    size = header.read_number()
+    header.read_number() # Attributes
+    if flags & 0x02:
+        header.read(4) # Modification time
+    checksum = None
+    if flags & 0x04:
+        checksum = int.from_bytes(header.read(4), 'little')
+
+    is_link = False
+    extra = _HeaderReader(header.data[len(header.data) - extra_size:])
+    while extra.position < len(extra.data):
+        record = _HeaderReader(extra.read(extra.read_number()))
+        record_type = record.read_number()
+        if record_type == 1:
+            raise ArchiveError("File in RAR file is encrypted")
+        if record_type == 5:
+            is_link = True
+
+    if flags & 0x01 or is_link:
+        return None
+    return size, checksum
+
+
+def _read_rar5_checksums(
+    file: IO[bytes],
+    file_size: int
+) -> List[Tuple[int, Union[int, None]]]:
+    result: List[Tuple[int, Union[int, None]]] = []
+    for _ in range(Constants.ARCHIVE_MAX_ENTRIES):
+        start = file.tell()
+        prefix = _HeaderReader(file.read(7))
+        header_checksum = int.from_bytes(prefix.read(4), 'little')
+        header_size = prefix.read_number()
+        raw_size = prefix.data[4:prefix.position]
+        file.seek(start + prefix.position)
+        header = _HeaderReader(file.read(header_size))
+        if (
+            len(header.data) != header_size
+            or crc32(raw_size + header.data) != header_checksum
+        ):
+            raise ArchiveError("RAR file has a damaged header")
+
+        block_type = header.read_number()
+        flags = header.read_number()
+        extra_size = header.read_number() if flags & 0x01 else 0
+        data_size = header.read_number() if flags & 0x02 else 0
+        if block_type == 5:
+            return result
+        if block_type == 4 or flags & 0x18:
+            raise ArchiveError("RAR file is encrypted or has multiple parts")
+
+        if block_type == 2:
+            entry = _parse_rar5_file(header, extra_size)
+            if entry is not None:
+                result.append(entry)
+
+        file.seek(data_size, SEEK_CUR)
+        if file.tell() > file_size:
+            break
+    raise ArchiveError("RAR file is not complete")
+
+
+def _read_rar4_checksums(
+    file: IO[bytes],
+    file_size: int
+) -> List[Tuple[int, Union[int, None]]]:
+    result: List[Tuple[int, Union[int, None]]] = []
+    for _ in range(Constants.ARCHIVE_MAX_ENTRIES):
+        _, block_type, flags, header_size = unpack('<HBHH', file.read(7))
+        if block_type == 0x7B:
+            return result
+
+        header = file.read(header_size - 7) if header_size > 7 else b''
+        if len(header) != header_size - 7:
+            break
+        if block_type == 0x73 and flags & 0x81:
+            raise ArchiveError("RAR file is encrypted or has multiple parts")
+
+        data_size = 0
+        if block_type in (0x74, 0x7A):
+            (
+                data_size, size, host_os, checksum, _, _, _, _, attributes
+            ) = unpack('<LLBLLBBHL', header[:25])
+            if flags & 0x0100:
+                high_data_size, high_size = unpack('<LL', header[25:33])
+                data_size += high_data_size << 32
+                size += high_size << 32
+
+            if block_type == 0x74:
+                if flags & 0x07:
+                    raise ArchiveError(
+                        "File in RAR file is encrypted or in multiple parts"
+                    )
+                is_folder = flags & 0xE0 == 0xE0
+                is_link = host_os == 3 and S_ISLNK(attributes)
+                if not (is_folder or is_link):
+                    result.append((size, checksum))
+
+        elif flags & 0x8000:
+            data_size, = unpack('<L', header[:4])
+
+        file.seek(data_size, SEEK_CUR)
+        if file.tell() > file_size:
+            break
+    raise ArchiveError("RAR file is not complete")
+
+
+def _read_rar_checksums(
+    archive_file: str
+) -> List[Tuple[int, Union[int, None]]]:
+    """Get the size and checksum of the files in a RAR file. The tool doesn't
+    notice it when the archive ends too early or when content is damaged.
+
+    Args:
+        archive_file (str): The path to the RAR file.
+
+    Raises:
+        ArchiveError: The archive isn't complete, or it's encrypted or a part of
+            multiple files.
+
+    Returns:
+        List[Tuple[int, Union[int, None]]]: The size and CRC32 (if there is one)
+            of every file, in order. Without folders and links.
+    """
+    with open(archive_file, 'rb') as file:
+        try:
+            if file.read(7) == b'Rar!\x1A\x07\x00':
+                return _read_rar4_checksums(file, getsize(archive_file))
+            file.seek(8)
+            return _read_rar5_checksums(file, getsize(archive_file))
+        except struct_error as e:
+            raise ArchiveError("RAR file is not complete") from e
+
+
+def _check_rar_content(archive_file: str) -> None:
+    expected = _read_rar_checksums(archive_file)
+    found: List[Tuple[int, int]] = []
+    process = Popen(
+        _get_command(
+            '-c', '-f', '-', '--format', 'pax', '@' + abspath(archive_file)
+        ),
+        stdin=DEVNULL, stdout=PIPE, stderr=DEVNULL,
+        env=_get_env()
+    )
+    timer = Timer(
+        Constants.ARCHIVE_LIST_TIMEOUT
+        + getsize(archive_file) / Constants.ARCHIVE_MIN_SPEED,
+        process.kill
+    )
+    timer.daemon = True
+    timer.start()
+    try:
+        with tar_open(fileobj=process.stdout, mode='r|') as tar:
+            for member in tar:
+                # What is left out here is a folder or link
+                source = tar.extractfile(member) if member.isfile() else None
+                if source is None:
+                    continue
+                checksum = 0
+                while chunk := source.read(CHUNK_SIZE):
+                    checksum = crc32(chunk, checksum)
+                found.append((member.size, checksum))
+        while process.stdout.read(CHUNK_SIZE): # type: ignore
+            pass
+        if process.wait() != 0:
+            raise ArchiveError("Failed to read all files in RAR file")
+
+    except TarError as e:
+        raise ArchiveError(f"Failed to read RAR file: {e}") from e
+
+    finally:
+        timer.cancel()
+        process.stdout.close() # type: ignore
+        process.kill()
+        process.wait()
+
+    if len(found) != len(expected) or any(
+        found_size != size or checksum not in (None, found_checksum)
+        for (size, checksum), (found_size, found_checksum)
+        in zip(expected, found)
+    ):
+        raise ArchiveError("Content of RAR file is damaged")
+    return
+
+
+def is_rar_intact(archive_file: str) -> bool:
+    """Whether everything in a RAR file is there and undamaged. Listing the files
+    is not enough, because that still works when that isn't the case.
+
+    Args:
+        archive_file (str): The path to the RAR file.
+
+    Returns:
+        bool: Whether it's certainly intact. So `False` for an archive that we
+            can't completely read for another reason too.
+    """
+    try:
+        if _get_type(archive_file) != 'rar':
+            return False
+        _check_rar_content(archive_file)
+        return True
+
+    except (ArchiveError, SubprocessError, OSError) as e:
+        LOGGER.warning("RAR file is damaged or can't be checked: %s", e)
+        return False
 
 
 # region ZIP

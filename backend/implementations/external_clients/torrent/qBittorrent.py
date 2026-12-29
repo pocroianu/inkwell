@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 
 from time import sleep, time
-from typing import Any, Collection, Dict, Tuple, Union
+from typing import Any, Collection, Dict, Iterator, List, Sequence, Tuple, Union
 
 from requests import Response
 from requests.exceptions import RequestException
@@ -248,12 +248,17 @@ class qBittorrent(BaseTorrentClient):
             result: Dict[str, ClientTorrent] = {}
             for torrent in response.json():
                 storage = torrent.get('content_path') or None
-                if storage and storage.rstrip('/\\') == (
-                    torrent.get('save_path') or ''
-                ).rstrip('/\\'):
-                    # Multiple files without a folder. The path is the folder
-                    # that all other downloads are in too.
-                    storage = None
+                folder = torrent.get('save_path') or None
+                for shared_folder in (folder, torrent.get('download_path')):
+                    if (
+                        storage and shared_folder
+                        and storage.rstrip('/\\')
+                            == shared_folder.rstrip('/\\')
+                    ):
+                        # Multiple files without a folder. The path is the
+                        # folder that all other downloads are in too. It's
+                        # another one as long as the torrent isn't complete.
+                        storage, folder = None, shared_folder
 
                 result[torrent['hash']] = {
                     'state': self.state_mapping.get(torrent['state']),
@@ -262,7 +267,8 @@ class qBittorrent(BaseTorrentClient):
                     'size': torrent['total_size'],
                     'progress': round(torrent['progress'] * 100, 2),
                     'speed': torrent['dlspeed'],
-                    'storage': storage
+                    'storage': storage,
+                    'folder': folder
                 }
             return result
 
@@ -271,6 +277,26 @@ class qBittorrent(BaseTorrentClient):
             raise ClientNotWorking(
                 BrokenClientReason.FAILED_PROCESSING_RESPONSE
             )
+
+    def list_files(
+        self,
+        torrent_ids: Sequence[str]
+    ) -> Iterator[Tuple[str, Union[List[str], None]]]:
+        for torrent_id in torrent_ids:
+            response = self.__api_request(
+                'GET', 'torrents/files', params={'hash': torrent_id}
+            )
+            if response.status_code == 404:
+                continue
+
+            files = None
+            try:
+                if response.ok:
+                    files = [str(file['name']) for file in response.json()]
+            except (KeyError, TypeError, ValueError):
+                pass
+            yield torrent_id, files
+        return
 
     @staticmethod
     def __is_added(response: Response) -> bool:

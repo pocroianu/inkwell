@@ -1,6 +1,9 @@
 # -*- coding: utf-8 -*-
 
+from ntpath import normpath as nt_normpath
 from os.path import abspath, isdir
+from posixpath import normpath as posix_normpath
+from re import compile
 from sqlite3 import IntegrityError
 from typing import List, Union, cast
 
@@ -9,11 +12,105 @@ from backend.base.custom_exceptions import (ExternalClientNotFound,
                                             RemoteMappingInvalid,
                                             RemoteMappingNotFound)
 from backend.base.definitions import RemoteMappingData
-from backend.base.files import are_folders_colliding, uppercase_drive_letter
+from backend.base.files import uppercase_drive_letter
 from backend.base.helpers import force_suffix
 from backend.base.logging import LOGGER
 from backend.internals.db import get_db
 
+windows_path_regex = compile(r'[A-Za-z]:[\\/]|\\\\')
+
+
+# region Paths
+def _is_windows_path(path: str) -> bool:
+    return windows_path_regex.match(path) is not None
+
+
+def _format_remote_path(path: str) -> str:
+    """Normalise the path of a folder on the system of the client. That could be
+    a different OS, so it has nothing to do with the paths on our system.
+
+    Args:
+        path (str): The path to the folder.
+
+    Raises:
+        RemoteMappingInvalid: It's not an absolute path.
+
+    Returns:
+        str: The path, ending with a (back)slash.
+    """
+    if _is_windows_path(path):
+        return uppercase_drive_letter(force_suffix(nt_normpath(path), '\\'))
+
+    if not path.startswith('/'):
+        raise RemoteMappingInvalid(path)
+
+    # Two slashes at the start are kept otherwise
+    return force_suffix(posix_normpath('/' + path.lstrip('/')), '/')
+
+
+def _get_path_inside(path: str, folder: str) -> Union[str, None]:
+    """Get the part of the path that comes after a folder.
+
+    Args:
+        path (str): The path to a file or folder. If it's the folder itself, then
+            it doesn't matter whether it ends with a slash.
+        folder (str): The folder, ending with a slash.
+
+    Returns:
+        Union[str, None]: The part, or `None` if the path isn't in the folder.
+    """
+    compare_path, compare_folder = path, folder
+    if _is_windows_path(folder):
+        # Clients use both types of slashes, and the case doesn't matter
+        compare_path = path.replace('\\', '/').lower()
+        compare_folder = folder.replace('\\', '/').lower()
+        if len(compare_path) != len(path):
+            # Some characters are longer in lowercase
+            compare_path = path.replace('\\', '/')
+            compare_folder = folder.replace('\\', '/')
+
+    if compare_path.startswith(compare_folder):
+        return path[len(folder):]
+    if compare_path + compare_folder[-1:] == compare_folder:
+        return ''
+    return None
+
+
+def _translate_path(
+    path: str,
+    from_folder: str,
+    to_folder: str
+) -> Union[str, None]:
+    """Move a path from one folder to another, which could be on another OS.
+
+    Args:
+        path (str): The path to a file or folder.
+        from_folder (str): The folder that it's in, ending with a slash.
+        to_folder (str): The folder that replaces it, ending with a slash.
+
+    Returns:
+        Union[str, None]: The path with the slashes that fit the new folder, or
+            `None` if the path isn't in the folder.
+    """
+    rest = _get_path_inside(path, from_folder)
+    if rest is None:
+        return None
+
+    if _is_windows_path(from_folder):
+        rest = rest.replace('\\', '/')
+    if to_folder.endswith('\\'):
+        rest = rest.replace('/', '\\')
+    return to_folder + rest
+
+
+def _are_colliding(folder_1: str, folder_2: str) -> bool:
+    return (
+        _get_path_inside(folder_1, folder_2) is not None
+        or _get_path_inside(folder_2, folder_1) is not None
+    )
+
+
+# region Validation
 
 def _local_folder_is_valid(
     external_download_client_id: int,
@@ -46,10 +143,7 @@ def _local_folder_is_valid(
         if entry['id'] == (skip_mapping_id or -1):
             continue
 
-        if are_folders_colliding(
-            local_path,
-            (entry['local_path'],)
-        ):
+        if _are_colliding(local_path, entry['local_path']):
             return False
 
     return True
@@ -86,10 +180,7 @@ def _remote_folder_is_valid(
         if entry['id'] == (skip_mapping_id or -1):
             continue
 
-        if are_folders_colliding(
-            remote_path,
-            (entry['remote_path'],)
-        ):
+        if _are_colliding(remote_path, entry['remote_path']):
             return False
 
     return True
@@ -197,9 +288,7 @@ class RemoteMapping:
             data['local_path'] = formatted_local_path
 
         if remote_path:
-            formatted_remote_path = uppercase_drive_letter(
-                force_suffix(abspath(remote_path))
-            )
+            formatted_remote_path = _format_remote_path(remote_path)
 
             if not _remote_folder_is_valid(
                 data['external_download_client_id'],
@@ -273,6 +362,18 @@ class RemoteMappings:
         return RemoteMapping(mapping_id)
 
     @classmethod
+    def __get_for_client(
+        cls,
+        external_download_client_id: int
+    ) -> List[RemoteMappingData]:
+        return [
+            mapping
+            for mapping in cls.get_all()
+            if mapping['external_download_client_id']
+                == external_download_client_id
+        ]
+
+    @classmethod
     def local_to_remote(
         cls,
         external_download_client_id: int,
@@ -289,21 +390,13 @@ class RemoteMappings:
         Returns:
             str: The translated path.
         """
-        local_to_remote = get_db().execute("""
-            SELECT local_path, remote_path
-            FROM remote_mappings
-            WHERE
-                external_download_client_id = ?
-                AND ? LIKE local_path || '%'
-            LIMIT 1;
-            """,
-            (external_download_client_id, path)
-        ).fetchone()
-
-        if not local_to_remote:
-            return path
-
-        return local_to_remote[1] + path[len(local_to_remote[0]):]
+        for mapping in cls.__get_for_client(external_download_client_id):
+            result = _translate_path(
+                path, mapping['local_path'], mapping['remote_path']
+            )
+            if result is not None:
+                return result
+        return path
 
     @classmethod
     def remote_to_local(
@@ -322,21 +415,13 @@ class RemoteMappings:
         Returns:
             str: The translated path.
         """
-        remote_to_local = get_db().execute("""
-            SELECT remote_path, local_path
-            FROM remote_mappings
-            WHERE
-                external_download_client_id = ?
-                AND ? LIKE remote_path || '%'
-            LIMIT 1;
-            """,
-            (external_download_client_id, path)
-        ).fetchone()
-
-        if not remote_to_local:
-            return path
-
-        return remote_to_local[1] + path[len(remote_to_local[0]):]
+        for mapping in cls.__get_for_client(external_download_client_id):
+            result = _translate_path(
+                path, mapping['remote_path'], mapping['local_path']
+            )
+            if result is not None:
+                return result
+        return path
 
     @classmethod
     def add(
@@ -371,9 +456,7 @@ class RemoteMappings:
         formatted_local_path = uppercase_drive_letter(
             force_suffix(abspath(local_path))
         )
-        formatted_remote_path = uppercase_drive_letter(
-            force_suffix(abspath(remote_path))
-        )
+        formatted_remote_path = _format_remote_path(remote_path)
 
         if not isdir(formatted_local_path):
             raise FolderNotFound(local_path)

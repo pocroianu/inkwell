@@ -111,18 +111,20 @@ class fetching_torrents(unittest.TestCase):
         server = FakeServer(lambda *_: (
             remaining.pop(0) if len(remaining) > 1 else remaining[0]
         ))
+        self.replies = replies
         self.addCleanup(server.close)
         return server
 
     def assert_fails(self, server: FakeServer, reason: EDFR):
         with self.assertRaises(TorrentFetchFailure) as cm:
-            fetch_torrent(server.url + '/dl?apikey=example')
+            fetch_torrent(server.url + '/dl?apikey=example', server.url)
         self.assertEqual(cm.exception.reason, reason)
         return cm.exception
 
     def test_torrent_body(self):
         content = build_torrent()
-        result = fetch_torrent(self.serve((200, {}, content)).url)
+        url = self.serve((200, {}, content)).url
+        result = fetch_torrent(url, url)
         assert isinstance(result, TorrentFile)
         self.assertEqual(result.content, content)
 
@@ -132,7 +134,7 @@ class fetching_torrents(unittest.TestCase):
             (302, {'Location': '/other'}, b''),
             (301, {'Location': magnet}, b'')
         )
-        self.assertEqual(fetch_torrent(server.url), magnet)
+        self.assertEqual(fetch_torrent(server.url, server.url), magnet)
         self.assertEqual(server.requests[1][1], '/other')
 
     def test_redirect_loop_and_protocol(self):
@@ -150,7 +152,8 @@ class fetching_torrents(unittest.TestCase):
         inner = self.serve((200, {}, build_torrent()))
         port = inner.server.server_port
         for location in (
-            f'http://localhost:{port}/', f'http://127.0.0.2:{port}/',
+            f'http://localhost:{port}/', f'http://127.0.0.1:{port}/',
+            f'http://127.0.0.2:{port}/',
             f'http://2130706433:{port}/', f'http://[::1]:{port}/',
             f'http://[::ffff:127.0.0.1]:{port}/', f'http://0.0.0.0:{port}/',
             f'http://user@localhost:{port}/',
@@ -174,14 +177,63 @@ class fetching_torrents(unittest.TestCase):
     def test_redirect_to_indexer(self):
         """The link can be for another name of the indexer."""
         content = build_torrent()
-        inner = self.serve((200, {}, content))
-        for host in ('127.0.0.1', 'localhost'):
-            server = self.serve((302, {
-                'Location': f'http://{host}:{inner.server.server_port}/a'
-            }, b''))
-            result = fetch_torrent(server.url, 'LOCALHOST')
-            assert isinstance(result, TorrentFile)
-            self.assertEqual(result.content, content)
+        for link_host, redirect_host, indexer_host in (
+            ('127.0.0.1', '127.0.0.1', 'LOCALHOST'),
+            ('127.0.0.1', 'localhost', '127.0.0.1'),
+            ('localhost', '127.0.0.1', 'localhost'),
+            ('LocalHost', 'localhost', 'user:pass@127.0.0.1')
+        ):
+            with self.subTest(link=link_host, indexer=indexer_host):
+                server = self.serve((302, {}, b''), (200, {}, content))
+                port = server.server.server_port
+                self.replies[0][1]['Location'] = (
+                    f'http://{redirect_host}:{port}/a'
+                )
+                result = fetch_torrent(
+                    f'http://{link_host}:{port}/1/download',
+                    f'http://{indexer_host}:{port}/1/api'
+                )
+                assert isinstance(result, TorrentFile)
+                self.assertEqual(result.content, content)
+
+    def test_link_to_internal_host(self):
+        """Link itself is as untrusted as a redirect."""
+        inner = self.serve((200, {}, build_torrent()))
+        url = f'{inner.url}/1/download?apikey=abcsecret&link=defsecret'
+        port = inner.server.server_port
+        for indexer_url in (
+            None, 'http://127.0.0.1:9/', 'http://127.0.0.1/',
+            f'http://127.0.0.2:{port}/', 'https://indexer.example/api'
+        ):
+            with self.subTest(indexer=indexer_url), patch.object(
+                HTTPAdapter, 'send', side_effect=ConnectionError
+            ) as send, self.assertLogs('Inkwell', 'ERROR') as logs:
+                with self.assertRaises(TorrentFetchFailure) as cm:
+                    fetch_torrent(url, indexer_url)
+                self.assertEqual(
+                    cm.exception.reason, EDFR.LINK_NOT_ON_INDEXER
+                )
+                send.assert_not_called()
+                self.assertIn(inner.url, logs.output[0])
+                self.assertNotIn('secret', logs.output[0])
+                if indexer_url:
+                    self.assertIn(indexer_url.split('/')[2], logs.output[0])
+                    self.assertIn('Change the URL', logs.output[0])
+
+    def test_link_with_unknown_name(self):
+        """Name of a container that we can't find."""
+        with patch(
+            'backend.implementations.torrent_file.getaddrinfo',
+            side_effect=OSError
+        ), self.assertLogs('Inkwell', 'WARNING'):
+            for url, reason in (
+                ('http://prowlarr:9696/1/download', EDFR.LINK_NOT_ON_INDEXER),
+                ('http://jackett:9117/dl/a/', EDFR.LINK_NOT_ON_INDEXER),
+                ('http://gone.example/a.torrent', EDFR.LINK_BROKEN)
+            ):
+                with self.assertRaises(TorrentFetchFailure) as cm:
+                    fetch_torrent(url, 'http://192.0.2.1/')
+                self.assertEqual(cm.exception.reason, reason)
 
     def test_redirect_to_public_host(self):
         """Host is resolved once, and that is where we connect to."""
@@ -204,7 +256,7 @@ class fetching_torrents(unittest.TestCase):
         ) as resolve, patch(
             'urllib3.util.connection.create_connection', connect
         ):
-            result = fetch_torrent(server.url)
+            result = fetch_torrent(server.url, server.url)
         assert isinstance(result, TorrentFile)
         self.assertEqual(result.content, content)
         self.assertEqual(connected, ['127.0.0.1', '8.8.8.8'])
@@ -284,7 +336,7 @@ class fetching_torrents(unittest.TestCase):
         with self.assertLogs('Inkwell', 'DEBUG') as logs:
             self.assertRaises(
                 TorrentFetchFailure, fetch_torrent,
-                server.url + '/dl?apikey=abcsecret&link=defsecret'
+                server.url + '/dl?apikey=abcsecret&link=defsecret', server.url
             )
         self.assertNotIn('secret', '\n'.join(logs.output))
 

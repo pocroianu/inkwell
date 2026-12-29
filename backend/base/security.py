@@ -212,10 +212,14 @@ def get_security_headers() -> Dict[str, str]:
 class LoginRateLimiter:
     """
     Slows down login attempts, per client in combination with the username and
-    for all clients together. Nobody is ever locked out completely, because
-    someone else could cause that when both have the same address, like behind a
-    proxy. A browser that logged in before isn't affected by others at all. The
-    memory usage is bounded by only remembering the most recent clients.
+    for all clients together. No client is ever blocked for a fixed period, but
+    someone who keeps trying does use up the attempts of all clients together.
+    That's why the first few attempts of every address have their own, larger
+    limit. What remains is that a new browser can have a hard time logging in
+    during an attack from the same address (e.g. when a proxy hides the
+    addresses), or from a huge amount of addresses. A browser that logged in
+    before isn't affected by others at all. The memory usage is bounded by only
+    remembering the most recent clients.
     """
 
     def __init__(
@@ -255,28 +259,61 @@ class LoginRateLimiter:
         self.max_clients = max_clients
         self._attempts: OrderedDict[Tuple[str, str], Deque[float]] = OrderedDict()
         self._global_attempts: Deque[float] = deque(maxlen=global_max_attempts)
+        self._address_attempts: OrderedDict[str, Deque[float]] = OrderedDict()
+        self._last_newcomer = float('-inf')
         self._lock = Lock()
         return
 
     @staticmethod
+    def _normalise_address(address: str) -> str:
+        # One IPv6 client generally has a complete /64 network
+        try:
+            ip = ip_address(address)
+        except ValueError:
+            return address
+        if isinstance(ip, IPv6Address):
+            if ip.ipv4_mapped:
+                return str(ip.ipv4_mapped)
+            return str(ip_network((ip, 64), strict=False))
+        return str(ip)
+
     def _client_key(
+        self,
         address: str,
         username: str,
         device: Union[str, None]
     ) -> Tuple[str, str]:
         if device is not None:
             return 'device', device
+        return self._normalise_address(address), username
 
-        # One IPv6 client generally has a complete /64 network
-        try:
-            ip = ip_address(address)
-        except ValueError:
-            return address, username
-        if isinstance(ip, IPv6Address):
-            if ip.ipv4_mapped:
-                return str(ip.ipv4_mapped), username
-            return str(ip_network((ip, 64), strict=False)), username
-        return str(ip), username
+    def _get_global_wait_time(self, address: str, now: float) -> float:
+        wait_time = self._get_wait_time(
+            self._global_attempts, self.global_slowdown, now
+        )
+        if wait_time <= 0:
+            return wait_time
+
+        attempts = self._address_attempts.get(address)
+        if attempts and self._get_wait_time(attempts, self.window, now) > 0:
+            return wait_time
+        return min(
+            wait_time,
+            self._last_newcomer + Constants.LOGIN_NEWCOMER_SLOWDOWN - now
+        )
+
+    def _count_for_everyone(self, address: str, now: float) -> None:
+        self._global_attempts.append(now)
+        attempts = self._address_attempts.setdefault(
+            address, deque(maxlen=Constants.LOGIN_NEWCOMER_ATTEMPTS)
+        )
+        if len(attempts) < Constants.LOGIN_NEWCOMER_ATTEMPTS:
+            self._last_newcomer = now
+        attempts.append(now)
+        self._address_attempts.move_to_end(address)
+        if len(self._address_attempts) > self.max_clients:
+            self._address_attempts.popitem(last=False)
+        return
 
     def _get_wait_time(
         self,
@@ -313,6 +350,7 @@ class LoginRateLimiter:
                 until the next attempt is allowed.
         """
         key = self._client_key(address, username, device)
+        address = self._normalise_address(address)
         now = monotonic()
         with self._lock:
             attempts = self._attempts.setdefault(
@@ -324,8 +362,8 @@ class LoginRateLimiter:
 
             wait_time = self._get_wait_time(attempts, self.slowdown, now)
             if device is None:
-                wait_time = max(wait_time, self._get_wait_time(
-                    self._global_attempts, self.global_slowdown, now
+                wait_time = max(wait_time, self._get_global_wait_time(
+                    address, now
                 ))
             if wait_time > 0:
                 return ceil(wait_time)
@@ -333,7 +371,7 @@ class LoginRateLimiter:
             # Pushes out the oldest one when it's full
             attempts.append(now)
             if device is None:
-                self._global_attempts.append(now)
+                self._count_for_everyone(address, now)
             return 0
 
     def clear(
@@ -356,8 +394,16 @@ class LoginRateLimiter:
             self._attempts.pop(
                 self._client_key(address, username, device), None
             )
-            if device is None and self._global_attempts:
+            if device is not None:
+                return
+
+            if self._global_attempts:
                 self._global_attempts.pop()
+            address_attempts = self._address_attempts.get(
+                self._normalise_address(address)
+            )
+            if address_attempts:
+                address_attempts.pop()
         return
 
     def reset(self) -> None:
@@ -365,6 +411,8 @@ class LoginRateLimiter:
         with self._lock:
             self._attempts.clear()
             self._global_attempts.clear()
+            self._address_attempts.clear()
+            self._last_newcomer = float('-inf')
         return
 
 
