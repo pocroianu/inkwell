@@ -430,13 +430,15 @@ class Settings(metaclass=Singleton):
             if self.sv.auth_password:
                 raise SetupAlreadyDone()
 
+            if regenerate_api_key:
+                # No key is valid until the password is set, so by doing this
+                # first, the old key never works.
+                self.generate_api_key()
+
             self.__store({
                 'auth_username': hashed_username,
                 'auth_password': hashed_password
             })
-
-        if regenerate_api_key:
-            self.generate_api_key()
 
         LOGGER.info('The credentials of the web-UI have been set')
         return

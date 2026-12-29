@@ -107,7 +107,7 @@ function buildResults(results, api_key) {
 		tags.appendChild(issue_count);
 
 		const info_link = document.createElement('a');
-		info_link.href = result.site_url;
+		setLink(info_link, result.site_url);
 		info_link.innerText = 'Link';
 		info_link.onclick = e => e.stopImmediatePropagation();
 		tags.appendChild(info_link);
@@ -495,8 +495,8 @@ usingApiKey()
 .then(api_key => fillRootFolderInput(api_key));
 
 SearchEls.search_bar.cancel.onclick = clearSearch;
-SearchEls.window.form.action = 'javascript:addVolume();';
-SearchEls.search_bar.bar.action = 'javascript:search();';
+onSubmit(SearchEls.window.form, addVolume);
+onSubmit(SearchEls.search_bar.bar, search);
 
 SearchEls.filters.translations.onchange =
 SearchEls.filters.publisher.onchange =

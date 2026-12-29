@@ -52,6 +52,7 @@
 							<option value="password">Password</option>
 							<option value="username-password">Username And Password</option>
 						</select>
+						<p>Disabling authentication is only possible when the environment variable INKWELL_ALLOW_NO_AUTH is set to '1'.</p>
 					</td>
 				</tr>
 				<tr id="username-input-row">
@@ -65,7 +66,7 @@
 					<th><label for="password-input">Password</label></th>
 					<td>
 						<input type="password" id="password-input" required spellcheck="false" autocomplete="new-password">
-						<p>The password that is required to be entered to get access to web-UI and API.</p>
+						<p>The password that is required to be entered to get access to web-UI and API. At least 8 characters long.</p>
 					</td>
 				</tr>
 				<tr>
@@ -173,7 +174,7 @@
 				<tr>
 					<th><label for="download-logs-button">Download Logs</label></th>
 					<td>
-						<a id="download-logs-button" href="">Download Logs</a>
+						<a id="download-logs-button" href="#">Download Logs</a>
 					</td>
 				</tr>
 			</table>

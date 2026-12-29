@@ -65,7 +65,7 @@ function loadProposal(apiKey) {
 	};
 	const ffi = document.querySelector('#folder-filter-input');
 	if (ffi.offsetParent !== null && (ffi.value || null) !== null)
-		params.folder_filter = encodeURIComponent(ffi.value);
+		params.folder_filter = ffi.value;
 
 	hide(
 		[
@@ -138,7 +138,7 @@ function loadProposal(apiKey) {
 			}
 
 			const CV_link = entry.querySelector('a');
-			CV_link.href = result.cv.link || '';
+			setLink(CV_link, result.cv.link);
 			CV_link.innerText = buildMatchTitle(
 				result.cv.title, null, result.cv.issue_count
 			)
@@ -241,7 +241,7 @@ function editCVMatch(
 		const tr = liEls.proposalList.querySelector(`tr[data-rowid="${rowid}"]`)
 		rowidToFilepath[rowid].cv_id = parseInt(comicvine_id);
 		const link = tr.querySelector('a');
-		link.href = site_url;
+		setLink(link, site_url);
 		link.innerText = buildMatchTitle(title, year, issue_count)
 	});
 };
@@ -258,7 +258,7 @@ function searchCV() {
 				const entry = liEls.preBuild.searchResult.cloneNode(true);
 
 				const title = entry.querySelector('td:nth-child(1) a');
-				title.href = result.site_url;
+				setLink(title, result.site_url);
 				title.innerText = buildMatchTitle(
 					result.title, result.year, result.issue_count
 				)
@@ -309,7 +309,7 @@ usingApiKey()
 	liEls.buttons.importRename.onclick = e => importLibrary(api_key, true);
 });
 
-liEls.search.bar.action = 'javascript:searchCV();';
+onSubmit(liEls.search.bar, searchCV);
 liEls.selectAll.onchange = e => toggleSelectAll();
 liEls.buttons.cancel.forEach(b =>
 	b.onclick = e => hide(

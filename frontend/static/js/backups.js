@@ -56,7 +56,7 @@ function loadBackups(apiKey) {
 			downloadBackup.innerHTML = icons.download
             downloadBackup.title = "Download database backup"
 			downloadBackup.onclick = () =>
-				window.location.href = `${url_base}/api/system/database/backups/${backup.index}?api_key=${apiKey}`
+				downloadFile(`/system/database/backups/${backup.index}`, apiKey, backup.filename)
             actions.appendChild(downloadBackup)
 
             const importBackup = document.createElement("button")
@@ -141,7 +141,7 @@ usingApiKey()
 .then(api_key => {
 	loadBackups(api_key)
 	backupEls.downloadDb.onclick = () =>
-		window.location.href = `${url_base}/api/system/database?api_key=${api_key}`
+		downloadFile('/system/database', api_key, 'Inkwell.db')
 	backupEls.uploadDb.open.onclick = openDatabaseUpload
 	backupEls.uploadDb.form.onsubmit = e => {
 		e.preventDefault()

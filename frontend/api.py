@@ -295,7 +295,8 @@ def api_public():
 
     result = {
         'authentication_method': authentication_method,
-        'setup_required': settings.is_setup_required()
+        'setup_required': settings.is_setup_required(),
+        'min_password_length': Constants.MIN_PASSWORD_LENGTH
     }
 
     return return_api(result)

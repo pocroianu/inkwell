@@ -563,10 +563,10 @@ usingApiKey()
 	document.querySelector('#add-usenet-client').onclick = e => loadTorrentList(api_key, 3);
 });
 
-document.querySelector('#edit-torrent-form').action = 'javascript:saveEditTorrent()';
-document.querySelector('#add-torrent-form').action = 'javascript:saveAddTorrent()';
+onSubmit(document.querySelector('#edit-torrent-form'), saveEditTorrent);
+onSubmit(document.querySelector('#add-torrent-form'), saveAddTorrent);
 document.querySelectorAll('#cred-container > form').forEach(
-	f => f.action = 'javascript:addCredential();'
+	f => onSubmit(f, addCredential)
 );
 document.querySelectorAll('#builtin-client-list > button').forEach(b => {
 	const tag = b.dataset.tag;
@@ -578,6 +578,6 @@ document.querySelectorAll('#builtin-client-list > button').forEach(b => {
 		showWindow('builtin-window');
 	};
 });
-document.querySelector('#add-mapping-form').action = 'javascript:addRemoteMapping()'
+onSubmit(document.querySelector('#add-mapping-form'), addRemoteMapping);
 document.querySelector('#add-remote-mapping').onclick = e => showAddRemoteMapping()
-document.querySelector('#edit-mapping-form').action = 'javascript:editRemoteMapping()'
+onSubmit(document.querySelector('#edit-mapping-form'), editRemoteMapping);

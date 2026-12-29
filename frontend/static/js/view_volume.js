@@ -216,7 +216,7 @@ function fillPage(data, api_key) {
 	tags.appendChild(total_size);
 	if (data.site_url !== "") {
 		const link = document.createElement('a');
-		link.href = data.site_url;
+		setLink(link, data.site_url);
 		link.innerText = "link";
 		tags.appendChild(link);
 	};
@@ -381,7 +381,7 @@ function showManualSearch(api_key, issue_id=null) {
 				);
 
 			const title = entry.querySelector('a');
-			title.href = result.web_link;
+			setLink(title, result.web_link);
 			title.innerText = result.display_title;
 
 			entry.querySelector('.source-column').innerText = result.indexer_title;
@@ -974,7 +974,7 @@ function showIssueInfo(issue_id, api_key) {
 		if (json.result.site_url) {
 			const siteLink = document.createElement("a");
 			siteLink.innerText = "link";
-			siteLink.href = json.result.site_url;
+			setLink(siteLink, json.result.site_url);
 			issueTitle.innerText += " - ";
 			issueTitle.appendChild(siteLink);
 		}
@@ -1078,5 +1078,5 @@ document.querySelector('#general-file-match-entry input').onchange = e => handle
 document.querySelector('#cancel-match-issues').onclick = e => showWindow('manage-window');
 document.querySelector('#submit-match-issues').onclick = e => processIssueMatch();
 
-document.querySelector('#edit-form').action = 'javascript:editVolume();';
-document.querySelector('#delete-form').action = 'javascript:deleteVolume();';
+onSubmit(document.querySelector('#edit-form'), editVolume);
+onSubmit(document.querySelector('#delete-form'), deleteVolume);
