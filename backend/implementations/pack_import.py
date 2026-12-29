@@ -48,6 +48,7 @@ if TYPE_CHECKING:
 
 # autopep8: off
 chronology_regex = compile(r'^\d{1,4}(?:\s*[\-\._]+\s*|(?<=^0\d)\s+|(?<=^0\d\d)\s+|(?<=^0\d\d\d)\s+)(?=\D*[a-z].*\d)', IGNORECASE)
+date_prefix_regex = compile(r'^(?:\d{1,4}\s*[\-\._]+\s*)?[\(\[]?((?:18|19|20)\d{2}[\-\._](?:0[1-9]|1[0-2]))(?:[\-\._]\d{2})?[\)\]]?[\s\-\._]+(?=\D*[a-z].*\d)', IGNORECASE)
 variant_regex = compile(r'\b(?:variants?|virgin|textless|(?<!\d\s)covers|covers?[\s\-_]only)\b', IGNORECASE)
 collection_folder_regex = compile(r'\b(?:tpbs?|trades?|trade[\s\-_]?paper[\s\-_]?backs?|omnibus(?:es)?|compendi(?:um|ums|a)|hard[\s\-_]?covers|collected[\s\-_]editions?|spin[\s\-_]?offs?)\b', IGNORECASE)
 # autopep8: on
@@ -363,6 +364,30 @@ class SelectedUnit:
     "The issues that it's for, if known"
 
 
+def _remove_order_prefix(name: str) -> str:
+    """Remove the place in the reading order from the start of a name. If that
+    is a date, then it's moved to the end, as it tells what volume it is.
+
+    ```
+    >>> _remove_order_prefix("001 - Example Comics 001 (1939)")
+    'Example Comics 001 (1939)'
+    >>> _remove_order_prefix("1939-10 - Example Comics 001")
+    'Example Comics 001 (1939-10)'
+    ```
+
+    Args:
+        name (str): The name, without extension.
+
+    Returns:
+        str: The name without the prefix.
+    """
+    name = chronology_regex.sub('', name, count=1)
+    date = date_prefix_regex.match(name)
+    if date is None:
+        return name
+    return f'{name[date.end():]} ({date.group(1)})'
+
+
 def _filename_data_options(unit: ComicUnit) -> List[FilenameData]:
     """Extract the data from the name. Files in packs often have their place in
     the reading order in front, e.g. '001 - Marvel Comics #1 (1939-10)'. So also
@@ -374,7 +399,10 @@ def _filename_data_options(unit: ComicUnit) -> List[FilenameData]:
     )]
 
     folder, file = dirname(unit.name), basename(unit.name)
-    clean_file = chronology_regex.sub('', file, count=1)
+    extension = '' if unit.is_page_folder else recognize_extension(file)
+    clean_file = _remove_order_prefix(
+        file[:len(file) - len(extension)]
+    ) + extension
     if clean_file != file:
         result.append(extract_filename_data(
             join(folder, clean_file) + suffix, assume_volume_number=False
@@ -436,6 +464,115 @@ def _match_unit(
     return None
 
 
+def _match_units(
+    units: Sequence[ComicUnit],
+    volume_data: VolumeData,
+    volume_issues: List[IssueData]
+) -> List[SelectedUnit]:
+    """Get all comics of a pack that are for the volume.
+
+    Args:
+        units (Sequence[ComicUnit]): Everything that is in the pack.
+        volume_data (VolumeData): The data of the volume.
+        volume_issues (List[IssueData]): The issues of the volume.
+
+    Returns:
+        List[SelectedUnit]: The comics and the issues that they're for.
+    """
+    end_year = max(
+        (extract_year_from_date(i.date, 0) for i in volume_issues),
+        default=None
+    ) or volume_data.year
+
+    return [
+        match
+        for match in (
+            _match_unit(unit, volume_data, volume_issues, end_year)
+            for unit in units
+            if not (
+                volume_data.special_version == SpecialVersion.NORMAL
+                and collection_folder_regex.search(dirname(unit.inner_name))
+            )
+        )
+        if match is not None
+    ]
+
+
+def _get_wanted_issues(
+    volume_issues: List[IssueData],
+    explicit_issues: Collection[int]
+) -> Set[int]:
+    return {
+        i.id for i in volume_issues
+        if i.id in explicit_issues or i.monitored and not _is_downloaded(i)
+    }
+
+
+def pack_contains_wanted(
+    files: List[str],
+    volume_data: VolumeData,
+    volume_issues: List[IssueData],
+    issue_id: Union[int, None],
+    only_monitored: bool = True
+) -> bool:
+    """Check, before downloading a pack, whether it has a file for an issue that
+    is wanted. Files are matched in the same way as after downloading.
+
+    Args:
+        files (List[str]): The relative filepaths of the files in the pack.
+
+        volume_data (VolumeData): The data of the volume.
+
+        volume_issues (List[IssueData]): The issues of the volume, including
+            their files.
+
+        issue_id (Union[int, None]): The ID of the wanted issue, or `None` if
+            everything that would be imported is wanted.
+
+        only_monitored (bool, optional): Whether only monitored issues will be
+            imported.
+            Defaults to True.
+
+    Returns:
+        bool: Whether there is a file for a wanted issue.
+    """
+    units: Dict[str, ComicUnit] = {}
+    for file in files:
+        if (
+            not file.lower().endswith(FileConstants.CONTENT_EXTENSIONS)
+            or _is_junk(file)
+        ):
+            continue
+
+        is_page = _is_image(file)
+        name = dirname(file) if is_page else file
+        units.setdefault(name, ComicUnit(
+            name=name,
+            inner_name=name.partition('/')[2] or name,
+            size=0,
+            files=(),
+            is_page_folder=is_page
+        ))
+
+    if issue_id is not None:
+        wanted = {issue_id}
+    elif (
+        not only_monitored
+        or volume_data.special_version in ONE_ISSUE_VERSIONS
+    ):
+        wanted = {i.id for i in volume_issues}
+    else:
+        wanted = _get_wanted_issues(volume_issues, ())
+
+    return any(
+        issue.id in wanted
+        for match in _match_units(
+            list(units.values()), volume_data, volume_issues
+        )
+        for issue in match.issues
+    )
+
+
 def select_units(
     units: Sequence[ComicUnit],
     volume_data: VolumeData,
@@ -467,31 +604,16 @@ def select_units(
     Returns:
         List[SelectedUnit]: What to import, at most one for each issue.
     """
-    end_year = max(
-        (extract_year_from_date(i.date, 0) for i in volume_issues),
-        default=None
-    ) or volume_data.year
     monitored = {
         i.id for i in volume_issues if i.monitored
     }.union(explicit_issues)
-    wanted = {
-        i.id for i in volume_issues
-        if i.id in explicit_issues or i.monitored and not _is_downloaded(i)
-    }
+    wanted = _get_wanted_issues(volume_issues, explicit_issues)
 
     matches: List[SelectedUnit] = []
-    for unit in units:
-        inner_folder = dirname(unit.inner_name)
-        if (
-            volume_data.special_version == SpecialVersion.NORMAL
-            and collection_folder_regex.search(inner_folder)
-        ):
-            continue
-
-        match = _match_unit(unit, volume_data, volume_issues, end_year)
-        if match is None or not any(i.id in wanted for i in match.issues):
-            if match is not None:
-                matches.append(match)
+    for match in _match_units(units, volume_data, volume_issues):
+        unit = match.unit
+        if not any(i.id in wanted for i in match.issues):
+            matches.append(match)
             continue
 
         if (
@@ -715,7 +837,7 @@ def _place_units(
         name = basename(selected.unit.name.replace('\\', '/'))
         if not selected.unit.is_page_folder:
             name = extensionless_filepath(name)
-        name = chronology_regex.sub('', name, count=1)
+        name = _remove_order_prefix(name)
         return sanitize_filename(
             name, settings.replace_illegal_characters
         ).replace('/', '').lstrip('.') or 'Unknown'

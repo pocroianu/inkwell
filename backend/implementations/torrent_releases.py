@@ -7,15 +7,11 @@ Understanding the releases on torrent trackers, especially packs
 from re import IGNORECASE, compile
 from typing import List, Tuple, Union
 
-from backend.base.definitions import (FileConstants, IssueData,
-                                      SearchResultData, SpecialVersion,
-                                      VolumeData)
-from backend.base.file_extraction import (extract_filename_data,
-                                          refine_special_version)
-from backend.base.helpers import (extract_year_from_date, force_range,
+from backend.base.definitions import (IssueData, SearchResultData,
+                                      SpecialVersion, VolumeData)
+from backend.base.helpers import (extract_year_from_date,
                                   strongly_normalize_string)
-from backend.implementations.matching import (folder_extraction_filter,
-                                              match_title, match_year)
+from backend.implementations.matching import match_title, match_year
 
 # autopep8: off
 vip_regex = compile(r'\s*[\[\(\{]\s*VIP\s*[\]\)\}]', IGNORECASE)
@@ -241,60 +237,6 @@ def get_series_pack_reason(
         return "Possibly a pack with the complete series"
 
     return None
-
-
-def pack_contains_wanted(
-    files: List[str],
-    volume_data: VolumeData,
-    volume_issues: List[IssueData],
-    issue_id: Union[int, None]
-) -> bool:
-    """Check if any file in a pack is for an issue that is wanted, in the same
-    way that files are selected after downloading.
-
-    Args:
-        files (List[str]): The relative filepaths of the files in the pack.
-        volume_data (VolumeData): The data of the volume.
-        volume_issues (List[IssueData]): The issues of the volume.
-        issue_id (Union[int, None]): The ID of the wanted issue, or `None` if
-            all monitored issues are wanted.
-
-    Returns:
-        bool: Whether there is a file for a wanted issue.
-    """
-    wanted_numbers = [
-        i.calculated_issue_number
-        for i in volume_issues
-        if (i.id == issue_id if issue_id is not None else i.monitored)
-    ]
-    end_year = _get_end_year(volume_data, volume_issues)
-
-    for file in files:
-        if not file.endswith(FileConstants.CONTENT_EXTENSIONS):
-            continue
-
-        data = extract_filename_data(file, assume_volume_number=False)
-        if not folder_extraction_filter(
-            data, volume_data, volume_issues, end_year
-        ):
-            continue
-
-        data = refine_special_version(volume_data, data)
-        if volume_data.special_version not in (
-            SpecialVersion.NORMAL, SpecialVersion.VOLUME_AS_ISSUE
-        ):
-            if wanted_numbers:
-                return True
-            continue
-
-        if data['issue_number'] is None:
-            continue
-
-        start, end = force_range(data['issue_number'])
-        if any(start <= n <= end for n in wanted_numbers):
-            return True
-
-    return False
 
 
 def pack_has_archives(files: List[str]) -> bool:

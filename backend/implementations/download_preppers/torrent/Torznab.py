@@ -19,6 +19,7 @@ from backend.implementations.download_prepper_manager import DownloadPreppers
 from backend.implementations.external_client_manager import ExternalClients
 from backend.implementations.indexer_client_manager import IndexerClients
 from backend.implementations.indexer_throttle import indexer_throttle
+from backend.implementations.pack_import import pack_contains_wanted
 from backend.implementations.torrent_file import (ACCESS_DENIED_COOLDOWN,
                                                   DEFAULT_RATE_LIMIT_PAUSE,
                                                   FETCH_FAILED_COOLDOWN,
@@ -28,8 +29,9 @@ from backend.implementations.torrent_file import (ACCESS_DENIED_COOLDOWN,
                                                   fetch_torrent)
 from backend.implementations.torrent_releases import (
     clean_release_title, get_publisher_pack_reason, is_vip_release,
-    pack_contains_wanted, pack_has_archives)
+    pack_has_archives)
 from backend.implementations.volumes import Volume
+from backend.internals.settings import Settings
 
 EDFR = EnqueuingDownloadFailureReason
 
@@ -125,7 +127,7 @@ class TorznabPrepper(DownloadPrepper):
         """
         volume = Volume(self.volume_id)
         volume_data = volume.get_data()
-        volume_issues = volume.get_issues(_skip_files=True)
+        volume_issues = volume.get_issues()
 
         covered_issues = refine_special_version(
             volume_data,
@@ -180,7 +182,8 @@ class TorznabPrepper(DownloadPrepper):
             return covered_issues
 
         if not pack_contains_wanted(
-            torrent.files, volume_data, volume_issues, self.issue_id
+            torrent.files, volume_data, volume_issues, self.issue_id,
+            Settings().sv.import_only_monitored
         ):
             raise EnqueuingDownloadFailure(
                 EDFR.PACK_NOT_INSPECTABLE
