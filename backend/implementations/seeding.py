@@ -64,13 +64,18 @@ MAX_OWN_FILES = 10_000
 
 
 # region Own Files
-_own_files: OrderedDict[Tuple[int, int], None] = OrderedDict()
+_own_files: OrderedDict[Tuple[int, int, int, int], None] = OrderedDict()
 _own_files_lock = Lock()
 
 
-def _file_id(filepath: str) -> Tuple[int, int]:
+def _file_id(filepath: str) -> Tuple[int, int, int, int]:
+    """Survives renaming the file. The inode isn't enough, as most filesystems
+    give the one of a deleted file to the next file that is made."""
     file_stat = stat(filepath)
-    return file_stat.st_dev, file_stat.st_ino
+    return (
+        file_stat.st_dev, file_stat.st_ino,
+        file_stat.st_size, file_stat.st_mtime_ns
+    )
 
 
 def register_own_files(filepaths: Iterable[str]) -> None:

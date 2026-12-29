@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from typing import Any, Dict, List, Sequence, Union
 from unittest import TestCase
 from unittest.mock import patch
-from zipfile import ZipFile
+from zipfile import ZipFile, ZipInfo
 
 from flask import Flask
 
@@ -28,7 +28,8 @@ def comic(pages: int = 10, filler: str = '') -> bytes:
     result = BytesIO()
     with ZipFile(result, 'w') as zip:
         for page in range(pages):
-            zip.writestr(f'page{page:03}.jpg', f'{filler}{page}')
+            # Without the current time, so that it's always the same
+            zip.writestr(ZipInfo(f'page{page:03}.jpg'), f'{filler}{page}')
     return result.getvalue()
 
 

@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 
-from logging import INFO, LogRecord
+from logging import INFO, LogRecord, makeLogRecord
 from unittest import TestCase
 
 from backend.base.logging import (REDACTED, RedactionFormatter,
@@ -8,6 +8,15 @@ from backend.base.logging import (REDACTED, RedactionFormatter,
 
 
 class RedactionTests(TestCase):
+    def test_message_is_one_line(self):
+        record = makeLogRecord({
+            'msg': 'File %s', 'args': ('a\r\n[INFO] fake.cbz',)
+        })
+        self.assertEqual(
+            RedactionFormatter('%(message)s').format(record),
+            'File a\\r\\n[INFO] fake.cbz'
+        )
+
     def test_secrets_are_removed(self):
         for text in (
             "GET https://indexer.example/api?t=search&apikey=S3CRET&q=batman",

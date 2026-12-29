@@ -126,6 +126,13 @@ class UpToInfoFilter(logging.Filter):
 
 
 class RedactionFormatter(logging.Formatter):
+    def formatMessage(self, record: logging.LogRecord) -> str:
+        # Names from files and feeds shouldn't be able to fake a log line
+        record.message = record.message.replace(
+            '\r', '\\r'
+        ).replace('\n', '\\n')
+        return super().formatMessage(record)
+
     def format(self, record: logging.LogRecord) -> Any:
         return redact(super().format(record))
 

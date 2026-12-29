@@ -625,7 +625,7 @@ def normalize_string(s: str) -> str:
 
 combining_marks_regex = compile(r'[\u0300-\u036f]')
 remove_illegal_chars = compile(
-    r'(<|>|(?<!^\w):|\"|\||\?|\*|\x00|(?:\s|\.)+(?=$|\\|/))'
+    r'(<|>|(?<!^\w):|\"|\||\?|\*|\x00|(?<![\s.])[\s.]+(?=$|\\|/))'
 )
 compact_illegal_chars = compile(
     r'(\b[<>:]\b)'

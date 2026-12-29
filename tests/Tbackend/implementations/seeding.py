@@ -129,6 +129,16 @@ class ProtectedFilesTests(SeedingTestCase):
         register_own_files((self.normal,))
         self.assertEqual(self.protected(), {self.seeding})
 
+    def test_reused_inode_of_own_file(self):
+        client = self.add_client(self.seeding)
+        client.close()
+        register_own_files((self.normal,))
+        self.assertEqual(self.protected(), {self.seeding})
+        # Same inode, but the content of something else
+        with open(self.normal, 'r+b') as f:
+            f.write(b'something else that is longer')
+        self.assertEqual(self.protected(), {self.seeding, self.normal})
+
     def test_unreachable_client_that_was_known(self):
         client = self.add_client(self.seeding)
         linked = self.add_file('Example Comics 003 (1939).zip')
