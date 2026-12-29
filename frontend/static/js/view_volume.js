@@ -601,7 +601,7 @@ function loadConvertPreference(api_key) {
 			...json.result.format_preference,
 			'no conversion'
 		].join(' - ');
-		el.innerHTML = pref;
+		el.innerText = pref;
 		el.ariaLabel = `The format preference is the following: ${pref}`
 	});
 };

@@ -171,6 +171,10 @@ def _main(
         )
         # =================
 
+    except Exception:
+        # E.g. the port is already in use
+        LOGGER.exception('The webserver failed: ')
+
     finally:
         download_handler.stop_handle()
         task_handler.stop_handle()
