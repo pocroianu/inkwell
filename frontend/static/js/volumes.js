@@ -384,7 +384,7 @@ usingApiKey()
 		data => library_els.mass_edit.progress.innerText = `${data.current_item}/${data.total_items}`
 	);
 });
-library_els.search.container.action = 'javascript:searchLibrary();';
+onSubmit(library_els.search.container, searchLibrary);
 library_els.mass_edit.select_all.onchange =
 	e => library_els.views.table.querySelectorAll('input[type="checkbox"]')
 			.forEach(c => c.checked = library_els.mass_edit.select_all.checked);

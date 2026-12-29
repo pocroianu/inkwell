@@ -32,7 +32,7 @@ function fillList(api_key) {
             if (obj.download_link === null) {
                 // GC page blocked
                 link.innerText = obj.web_title || obj.web_link;
-                link.href = obj.web_link;
+                setLink(link, obj.web_link);
 
             } else {
                 // Download link blocked
@@ -43,7 +43,7 @@ function fillList(api_key) {
                 } else
                     link.innerText = obj.download_link;
 
-                link.href = obj.download_link;
+                setLink(link, obj.download_link);
             };
 
             entry.querySelector('.reason-column').innerText = reasonMap[obj.reason];

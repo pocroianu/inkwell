@@ -21,7 +21,8 @@ from backend.base.file_extraction import (cover_regex, extract_filename_data,
                                           extract_issue_number, page_regex,
                                           page_regex_2)
 from backend.base.files import (delete_empty_child_folders,
-                                delete_empty_parent_folders, list_files,
+                                delete_empty_parent_folders,
+                                folder_is_inside_folder, list_files,
                                 recognize_extension, rename_file)
 from backend.base.helpers import (DateFormatter, extract_year_from_date,
                                   filtered_iter, force_range,
@@ -216,6 +217,9 @@ def generate_volume_folder_path(
             volume folder, use the given custom path.
             Defaults to None.
 
+    Raises:
+        InvalidKeyValue: The folder is not inside the root folder.
+
     Returns:
         str: The absolute path to the volume folder, allowing custom folders.
     """
@@ -224,10 +228,18 @@ def generate_volume_folder_path(
     else:
         vf = generate_volume_folder_name(volume_data)
 
-    return sanitize_filepath(
+    volume_folder = sanitize_filepath(
         abspath(join(root_folder, vf)),
         Settings().sv.replace_illegal_characters
     )
+    if (
+        volume_folder == abspath(root_folder)
+        or not folder_is_inside_folder(root_folder, volume_folder)
+    ):
+        # Files get moved to, and deleted from, this folder
+        raise InvalidKeyValue('volume_folder', vf)
+
+    return volume_folder
 
 
 def _determine_format(

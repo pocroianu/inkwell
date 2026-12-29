@@ -9,23 +9,115 @@ import logging.config
 from io import StringIO
 from logging.handlers import RotatingFileHandler
 from os.path import exists, isdir, isfile, join
-from re import compile
-from typing import Any, Union
+from re import IGNORECASE, compile
+from typing import Any, Dict, Mapping, Union
 
 from backend.base.definitions import Constants
 
-_REDACTION_REGEX = compile(
+REDACTED = '<REDACTED>'
+
+_SENSITIVE_NAMES = (
     r"(?:"
-    r"(?<=['\"_]apikey['\"]:\s['\"])\w+|"
-    r"(?<=['\"_]api_key['\"]:\s['\"])\w+|"
-    r"(?<=['\"_]username['\"]:\s['\"])\w+|"
-    r"(?<=['\"_]password['\"]:\s['\"])\w+|"
-    r"(?<=apikey=)\w+|"
-    r"(?<=api_key=)\w+|"
-    r"(?<=username=)\w+|"
-    r"(?<=password=)\w+"
+    r"api[-_]?key|api[-_]?token|token|secret|passkey|pass[-_]?phrase|"
+    r"passwd|password|pwd|username|email|authkey|auth_salt|rsskey|"
+    r"torrent[-_]?pass|cf_clearance|security_hash|cookie"
     r")"
 )
+"The (end of) names of keys that have a value that should never be logged"
+
+_SENSITIVE_NAME_REGEX = compile(_SENSITIVE_NAMES + r"$", IGNORECASE)
+
+_REDACTIONS = (
+    # Credentials in a URL: https://user:pass@host
+    (
+        compile(r"(\b[a-z][a-z0-9+.-]{0,20}://)[^\s/?#'\"<>]+@", IGNORECASE),
+        rf"\1{REDACTED}@"
+    ),
+    # Authorization: Basic abc, 'Authorization': 'Bearer abc'
+    (
+        compile(
+            r"(authorization['\"]?\s*[:=]\s*(?:b?['\"])?)[^'\"\r\n]+",
+            IGNORECASE
+        ),
+        rf"\1{REDACTED}"
+    ),
+    # 'password': 'it\'s', "api_key": "abc", password='abc'
+    (
+        compile(
+            rf"({_SENSITIVE_NAMES}(?:\\?['\"])?\s*[:=]\s*b?)"
+            r"(?:'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"|\\\"[^\"\\]*\\\")",
+            IGNORECASE
+        ),
+        rf"\1'{REDACTED}'"
+    ),
+    # ?apikey=a%20b&, X-Api-Key: abc, and URL-encoded ones: apikey%3Dabc%26
+    (
+        compile(
+            rf"({_SENSITIVE_NAMES}(?:=|:\s?))(?!['\"\s])[^&\s'\"<>,;)}}\]]+",
+            IGNORECASE
+        ),
+        rf"\1{REDACTED}"
+    ),
+    (
+        compile(
+            rf"({_SENSITIVE_NAMES}%3D)(?:(?!%26)[^&\s'\"<>])+",
+            IGNORECASE
+        ),
+        rf"\1{REDACTED}"
+    ),
+    # Newznab download links use 'r' for the API key
+    (
+        compile(r"([?&]r=)\w{16,}", IGNORECASE),
+        rf"\1{REDACTED}"
+    ),
+    # Tracker URLs with the passkey in the path
+    (
+        compile(r"(/|%2F)\w{20,}(?=(?:/|%2F)announce)", IGNORECASE),
+        rf"\1{REDACTED}"
+    )
+)
+
+
+def is_sensitive_key(key: str) -> bool:
+    """Whether the value of a key with the given name should never be logged.
+
+    Args:
+        key (str): The name of the key.
+
+    Returns:
+        bool: Whether the value is sensitive.
+    """
+    return _SENSITIVE_NAME_REGEX.search(key) is not None
+
+
+def mask_sensitive_values(data: Mapping[str, Any]) -> Dict[str, Any]:
+    """Get a copy of the mapping where the values of sensitive keys are
+    replaced, such that it can be logged.
+
+    Args:
+        data (Mapping[str, Any]): The mapping to copy.
+
+    Returns:
+        Dict[str, Any]: The copy, without sensitive values.
+    """
+    return {
+        k: REDACTED if v and is_sensitive_key(k) else v
+        for k, v in data.items()
+    }
+
+
+def redact(text: str) -> str:
+    """Remove credentials from text.
+
+    Args:
+        text (str): The text that could contain credentials.
+
+    Returns:
+        str: The text without the credentials.
+    """
+    for regex, replacement in _REDACTIONS:
+        text = regex.sub(replacement, text)
+    return text
 
 
 class UpToInfoFilter(logging.Filter):
@@ -35,9 +127,7 @@ class UpToInfoFilter(logging.Filter):
 
 class RedactionFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> Any:
-        result = super().format(record)
-        result = _REDACTION_REGEX.sub('<REDACTED>', result)
-        return result
+        return redact(super().format(record))
 
 
 class ErrorColorFormatter(RedactionFormatter):
@@ -246,8 +336,8 @@ def get_log_file_contents() -> StringIO:
         lf = file + ext
         if not exists(lf):
             continue
-        with open(lf, 'r') as f:
-            sio.writelines(f)
+        with open(lf, 'r', errors='replace') as f:
+            sio.writelines(redact(line) for line in f)
 
     return sio
 

@@ -10,6 +10,7 @@
 
 	<link rel="stylesheet" href="{{ url_for('static', filename='css/general.css') }}">
 	<link rel="stylesheet" href="{{ url_for('static', filename='css/login.css') }}">
+	<script src="{{ url_for('static', filename='js/theme.js') }}"></script>
 	<script src="{{ url_for('static', filename='js/auth.js') }}"></script>
 	<script src="{{ url_for('static', filename='js/login.js') }}" defer></script>
 
@@ -18,7 +19,7 @@
 <body>
 	<div id="text-container">
 		<h1>Inkwell</h1>
-		<p>Please log in</p>
+		<p id="intro">Please log in</p>
 	</div>
 	<noscript>
 		WARNING: This web-UI does not work without JavaScript.
@@ -30,6 +31,16 @@
 		</div>
 		<div class="input-container">
 			<input type="password" id="password-input" autocomplete="current-password" placeholder="Password" required>
+		</div>
+		<div class="input-container setup-only hidden">
+			<input type="password" id="confirm-input" autocomplete="new-password" placeholder="Confirm password">
+		</div>
+		<div class="setup-only hidden">
+			<label for="new-key-input">
+				<input type="checkbox" id="new-key-input" checked>
+				Generate a new API key
+			</label>
+			<p>Recommended, as the current one might be known by others. Apps that use it need the new one.</p>
 		</div>
 		<button>Login</button>
 	</form>

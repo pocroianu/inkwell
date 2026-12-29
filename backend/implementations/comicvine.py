@@ -27,6 +27,7 @@ from backend.base.helpers import (AsyncSession, Session, batched,
                                   normalize_string, normalize_year,
                                   to_full_string_cv_id, to_string_cv_id)
 from backend.base.logging import LOGGER
+from backend.base.security import sanitize_html
 from backend.implementations.matching import select_best_volume_result_for_file
 from backend.internals.db import get_db
 from backend.internals.settings import Settings
@@ -73,7 +74,7 @@ ROLE_MAPPING = {
 def clean_description(description: str, short: bool = False) -> str:
     """Reduce the size of the volume/issue description (written in html) to only
     essential information. Removes images, lists (e.g. of authors), and fixes
-    links that have a relative URL.
+    links that have a relative URL. The result is safe to insert in the web-UI.
 
     Args:
         description (str): The description to clean.
@@ -151,8 +152,7 @@ def clean_description(description: str, short: bool = False) -> str:
                 Constants.CV_SITE_URL + '/' + href
             )
 
-    result = str(soup)
-    return result
+    return sanitize_html(str(soup))
 
 
 class ComicVine:
@@ -478,7 +478,7 @@ class ComicVine:
             FROM volumes
             WHERE comicvine_id IN ({','.join('?' for _ in formatted_results)})
             LIMIT 50;
-            """,
+            """, # nosec B608 # only placeholders are inserted
             tuple(r["comicvine_id"] for r in formatted_results)
         ))
 

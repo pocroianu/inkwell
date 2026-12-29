@@ -504,5 +504,5 @@ usingApiKey()
 	})
 });
 
-document.querySelector('#edit-indexer-form').action = 'javascript:saveEditIndexer()';
-document.querySelector('#add-indexer-form').action = 'javascript:saveAddIndexer()';
+onSubmit(document.querySelector('#edit-indexer-form'), saveEditIndexer);
+onSubmit(document.querySelector('#add-indexer-form'), saveAddIndexer);

@@ -1,7 +1,7 @@
 async function usingApiKey(redirect=true) {
-	const key_data = JSON.parse(localStorage.getItem('inkwell'));
+	const key_data = JSON.parse(localStorage.getItem('inkwell')) || {};
 
-	if (key_data.api_key === null
+	if (!key_data.api_key
 	|| (key_data.last_login < (Date.now() / 1000 - 86400))) {
 
 		return fetch(`${url_base}/api/auth`, {

@@ -23,7 +23,7 @@ function fillHistory(api_key) {
 			const entry = HistoryEls.entry.cloneNode(true);
 
 			const title = entry.querySelector('a');
-            title.href = obj.web_link;
+            setLink(title, obj.web_link);
 			title.innerText = obj.web_title;
             title.title = obj.web_title;
             if (obj.web_sub_title !== null)

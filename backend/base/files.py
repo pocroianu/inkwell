@@ -17,7 +17,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 from backend.base.definitions import CharConstants, FileConstants, OSType
 from backend.base.helpers import (check_filter, force_prefix,
-                                  force_suffix, get_os_type, run_rar)
+                                  force_suffix, get_os_type)
 from backend.base.logging import LOGGER
 
 
@@ -208,19 +208,15 @@ def archive_contains_issues(archive_file: str) -> bool:
     Returns:
         bool: Whether the archive file contains complete issue files.
     """
-    ext = splitext(archive_file)[1].lower()
+    from backend.base.archives import ArchiveError, list_archive
 
-    if ext == '.zip':
-        with ZipFile(archive_file, "r") as zip:
-            namelist = zip.namelist()
+    if splitext(archive_file)[1].lower() not in ('.zip', '.rar'):
+        return False
 
-    elif ext == '.rar':
-        namelist = run_rar([
-            "lb", # List archive contents bare
-            archive_file # Archive to list contents of
-        ]).stdout.split("\n")[:-1]
-
-    else:
+    try:
+        namelist = list_archive(archive_file)
+    except ArchiveError as e:
+        LOGGER.warning("Failed to look inside %s: %s", archive_file, e)
         return False
 
     return any(

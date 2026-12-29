@@ -2,6 +2,8 @@
 
 from dataclasses import asdict, dataclass, field
 from functools import lru_cache
+from hmac import compare_digest
+from threading import Lock
 from time import time
 
 try:
@@ -11,27 +13,31 @@ except ImportError:
     getgrnam = None
 
 from logging import INFO
-from os import urandom
-from os.path import abspath, isdir, join, sep
-from secrets import token_bytes
+from os.path import abspath, dirname, isdir, join, sep
+from secrets import token_bytes, token_hex
 from typing import Any, Dict, Mapping
 
 from backend.base.custom_exceptions import (ClientNotWorking,
                                             CredentialInvalid,
                                             FolderNotFound, InvalidKeyValue,
                                             InvalidSettingModification,
-                                            KeyNotFound)
+                                            KeyNotFound, SetupAlreadyDone)
 from backend.base.definitions import (BaseEnum, Constants, DateType,
                                       FileDate, OSType, ProxyType,
                                       SeedingHandling, StatusType)
-from backend.base.files import (are_folders_colliding, folder_path,
+from backend.base.files import (are_folders_colliding,
+                                folder_is_inside_folder, folder_path,
                                 uppercase_drive_letter)
 from backend.base.helpers import (CommaList, Singleton, build_proxy_url,
-                                  can_run_64bit_executable, force_suffix,
+                                  can_run_64bit_executable,
+                                  credential_needs_rehash, force_suffix,
                                   get_os_type, get_python_version,
                                   get_version_from_pyproject, hash_credential,
-                                  normalize_base_url, test_proxy_url)
-from backend.base.logging import LOGGER, set_log_level
+                                  normalize_base_url, test_proxy_url,
+                                  verify_credential)
+from backend.base.logging import (LOGGER, mask_sensitive_values,
+                                  set_log_level)
+from backend.base.security import no_auth_allowed
 from backend.internals.db import DBConnection, commit, get_db
 from backend.internals.db_migration import DatabaseMigrationHandler
 
@@ -76,7 +82,7 @@ class PublicSettingsValues:
     api_key: str = ''
     flaresolverr_base_url: str = ''
 
-    host: str = '0.0.0.0'
+    host: str = '0.0.0.0' # nosec B104 # reachable from outside container
     port: int = 5656
     url_base: str = ''
 
@@ -165,13 +171,14 @@ class SettingsValues(PublicSettingsValues):
 
     last_rss_sync: int = round(time()) - 86400
 
-    backup_host: str = '0.0.0.0'
+    backup_host: str = '0.0.0.0' # nosec B104 # backup of the host value
     backup_port: int = 5656
     backup_url_base: str = ''
 
 
 class Settings(metaclass=Singleton):
     def __init__(self) -> None:
+        self.__setup_lock = Lock()
         self._insert_missing_settings()
         return
 
@@ -212,6 +219,14 @@ class Settings(metaclass=Singleton):
             if issubclass(key_type, BaseEnum):
                 db_values[key] = key_type(value)
 
+            if key == 'format_preference':
+                # Could still contain formats that aren't supported anymore
+                db_values[key] = CommaList(
+                    entry
+                    for entry in db_values[key]
+                    if entry not in Constants.REMOVED_TARGET_FORMATS
+                )
+
         return SettingsValues(**db_values)
 
     @lru_cache(1)
@@ -245,6 +260,22 @@ class Settings(metaclass=Singleton):
             SettingsValues: The settings.
         """
         return self.get_settings()
+
+    def __store(self, formatted_data: Mapping[str, Any]) -> None:
+        """Store values in the database, without checking them.
+
+        Args:
+            formatted_data (Mapping[str, Any]): The keys and their new values.
+        """
+        get_db().executemany(
+            "UPDATE config SET value = ? WHERE key = ?;",
+            ((v, k) for k, v in formatted_data.items())
+        )
+        # Commit before clearing. Otherwise another thread could cache the old
+        # values again, and e.g. keep accepting an API key that is replaced.
+        commit()
+        self.clear_cache()
+        return
 
     def update(
         self,
@@ -291,10 +322,7 @@ class Settings(metaclass=Singleton):
 
         old_settings = self.get_settings()
 
-        get_db().executemany(
-            "UPDATE config SET value = ? WHERE key = ?;",
-            ((v, k) for k, v in formatted_data.items())
-        )
+        self.__store(formatted_data)
 
         if (
             'log_level' in data
@@ -302,9 +330,9 @@ class Settings(metaclass=Singleton):
         ):
             set_log_level(formatted_data['log_level'])
 
-        self.clear_cache()
-
-        LOGGER.info(f'Settings changed: {formatted_data}')
+        LOGGER.info(
+            'Settings changed: %s', mask_sensitive_values(formatted_data)
+        )
 
         return
 
@@ -343,14 +371,113 @@ class Settings(metaclass=Singleton):
 
     def generate_api_key(self) -> None:
         """Generate a new api key"""
-        LOGGER.debug('Generating new api key')
-
-        api_key = urandom(16).hex()
-        self.update({"api_key": api_key}, from_public=False)
-        self.clear_cache()
-
-        LOGGER.info(f'Setting api key regenerated: {api_key}')
+        self.__store({"api_key": token_hex(16)})
+        LOGGER.info('Setting api key regenerated')
         return
+
+    def is_api_key_valid(self, api_key: Any) -> bool:
+        """Check whether the API key is correct. No API key is valid as long as
+        the setup hasn't been done.
+
+        Args:
+            api_key (Any): The API key as given by the client.
+
+        Returns:
+            bool: Whether the API key is correct.
+        """
+        return (
+            isinstance(api_key, str)
+            and bool(self.sv.api_key)
+            and compare_digest(
+                api_key.encode(errors='replace'),
+                self.sv.api_key.encode()
+            )
+            and not self.is_setup_required()
+        )
+
+    def is_setup_required(self) -> bool:
+        """Whether a password should be set before anything can be used.
+
+        Returns:
+            bool: Whether setup is required.
+        """
+        return not self.sv.auth_password and not no_auth_allowed()
+
+    def setup_auth(
+        self,
+        username: str,
+        password: str,
+        regenerate_api_key: bool
+    ) -> None:
+        """Set the credentials of the web-UI for the first time.
+
+        Args:
+            username (str): The username, or an empty string for only a password.
+            password (str): The password.
+            regenerate_api_key (bool): Also replace the API key, because anyone
+                could get it while there was no password.
+
+        Raises:
+            SetupAlreadyDone: There already is a password.
+            InvalidKeyValue: The password is too short.
+        """
+        if len(password) < Constants.MIN_PASSWORD_LENGTH:
+            raise InvalidKeyValue('password', '')
+
+        hashed_username = hash_credential(username) if username else ''
+        hashed_password = hash_credential(password)
+        with self.__setup_lock:
+            if self.sv.auth_password:
+                raise SetupAlreadyDone()
+
+            if regenerate_api_key:
+                # No key is valid until the password is set, so by doing this
+                # first, the old key never works.
+                self.generate_api_key()
+
+            self.__store({
+                'auth_username': hashed_username,
+                'auth_password': hashed_password
+            })
+
+        LOGGER.info('The credentials of the web-UI have been set')
+        return
+
+    def check_auth(self, username: str, password: str) -> bool:
+        """Check the credentials of the web-UI. If they're correct but hashed
+        with outdated parameters, then they're hashed again.
+
+        Args:
+            username (str): The given username.
+            password (str): The given password.
+
+        Returns:
+            bool: Whether the credentials are correct.
+        """
+        sv = self.sv
+        # Always check both, such that the time it takes
+        # doesn't tell which one is incorrect.
+        username_correct = not sv.auth_username or verify_credential(
+            username, sv.auth_username, sv.auth_salt
+        )
+        password_correct = verify_credential(
+            password, sv.auth_password, sv.auth_salt
+        )
+        if not (username_correct and password_correct):
+            return False
+
+        outdated = {
+            key: hash_credential(value)
+            for key, value, current_hash in (
+                ('auth_username', username, sv.auth_username),
+                ('auth_password', password, sv.auth_password)
+            )
+            if current_hash and credential_needs_rehash(current_hash)
+        }
+        if outdated:
+            self.__store(outdated)
+
+        return True
 
     def backup_hosting_settings(self) -> None:
         """Backup the hosting settings in the database"""
@@ -434,20 +561,20 @@ class Settings(metaclass=Singleton):
                 converted_value = self.sv.auth_username
 
             elif value:
-                converted_value = hash_credential(
-                    self.sv.auth_salt,
-                    value
-                )
+                converted_value = hash_credential(value)
 
         elif key == 'auth_password':
             if value == Constants.CREDENTIAL_REPLACEMENT:
                 converted_value = self.sv.auth_password
 
             elif value:
-                converted_value = hash_credential(
-                    self.sv.auth_salt,
-                    value
-                )
+                if from_public and len(value) < Constants.MIN_PASSWORD_LENGTH:
+                    raise InvalidKeyValue(key, '')
+                converted_value = hash_credential(value)
+
+            elif self.sv.auth_password and not no_auth_allowed():
+                # Without a password, anyone could do the setup again
+                raise InvalidKeyValue(key, value)
 
         elif key in ('port', 'proxy_port') and not 0 < value <= 65_535:
             raise InvalidKeyValue(key, value)
@@ -488,7 +615,11 @@ class Settings(metaclass=Singleton):
                 force_suffix(abspath(value))
             )
 
-            if are_folders_colliding(
+            # The contents of the folder can be deleted by
+            # the user, so it should never contain the database.
+            if folder_is_inside_folder(
+                converted_value, dirname(DBConnection.default_file)
+            ) or are_folders_colliding(
                 converted_value,
                 RootFolders().get_folder_list()
             ):
@@ -552,11 +683,16 @@ class Settings(metaclass=Singleton):
             from backend.implementations.converters import ConvertersManager
 
             available = ConvertersManager.get_available_formats()
-            for entry in value:
+            # Inkwell can't create RAR files anymore, but the preference could
+            # still be saved from before, so ignore those instead of refusing.
+            converted_value = CommaList(
+                entry
+                for entry in value
+                if entry not in Constants.REMOVED_TARGET_FORMATS
+            )
+            for entry in converted_value:
                 if entry not in available:
                     raise InvalidKeyValue(key, value)
-
-            converted_value = value
 
         elif key == 'flaresolverr_base_url':
             from backend.implementations.flaresolverr import FlareSolverr

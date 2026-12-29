@@ -68,3 +68,13 @@ input:focus::placeholder {
 
 	font-size: 1.1rem;
 }
+
+.setup-only:not(.input-container) {
+	max-width: 18rem;
+	color: var(--text-color);
+	font-size: .9rem;
+}
+
+.setup-only p {
+	opacity: .8;
+}

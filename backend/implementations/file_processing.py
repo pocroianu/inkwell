@@ -4,6 +4,7 @@
 Processing/Altering individual files with permissions, ownership, file date, etc.
 """
 
+from json import dumps
 from typing import List, Union
 
 from backend.base.definitions import FileDate
@@ -41,8 +42,9 @@ def mass_set_file_date(
     if issue_id:
         issue_filter = "AND i.id = :issue_id"
     if filepath_filter:
-        filepath_list = "'" + "','".join(filepath_filter) + "'"
-        filepath_sql_filter = f"AND f.filepath IN ({filepath_list})"
+        filepath_sql_filter = """
+            AND f.filepath IN (SELECT value FROM json_each(:filepaths))
+        """
 
     cursor = get_db()
     cursor.execute(f"""
@@ -56,10 +58,11 @@ def mass_set_file_date(
             {issue_filter}
             {filepath_sql_filter}
             AND i.date IS NOT NULL
-        """,
+        """, # nosec B608 # only the constant filters above are inserted
         {
             "volume_id": volume_id,
-            "issue_id": issue_id or -1
+            "issue_id": issue_id or -1,
+            "filepaths": dumps(filepath_filter or [])
         }
     )
 

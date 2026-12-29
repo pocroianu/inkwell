@@ -8,13 +8,12 @@ from __future__ import annotations
 
 from functools import lru_cache
 from itertools import chain
-from os import utime
-from os.path import basename, dirname, getmtime, isfile, join, splitext
+from os.path import basename, dirname, join, splitext
 from tempfile import TemporaryDirectory
 from typing import Dict, List, Set, Tuple, Union
-from zipfile import ZipFile
 
-from backend.base.definitions import Constants, FileConstants, FileConverter
+from backend.base.archives import ArchiveError, extract_archive
+from backend.base.definitions import FileConstants, FileConverter
 from backend.base.file_extraction import extract_filename_data
 from backend.base.files import (archive_contains_issues, create_folder,
                                 create_zip_archive,
@@ -22,7 +21,6 @@ from backend.base.files import (archive_contains_issues, create_folder,
                                 delete_file_folder, extensionless_filepath,
                                 list_files, recognize_extension, rename_file,
                                 set_detected_extension)
-from backend.base.helpers import run_rar
 from backend.base.logging import LOGGER
 from backend.implementations.file_matching import scan_files
 from backend.implementations.matching import folder_extraction_filter
@@ -104,6 +102,30 @@ def extract_files_from_folder(
     return list(indexed_renamings.values())
 
 
+def _extract_archive(file: str, folder: str) -> bool:
+    """Extract an archive, before the archive itself gets deleted.
+
+    Args:
+        file (str): The path to the archive.
+        folder (str): The folder to extract the files to.
+
+    Returns:
+        bool: Whether everything was extracted. If not, then the archive should
+            be kept.
+    """
+    try:
+        extract_archive(file, folder)
+    except ArchiveError as e:
+        LOGGER.error("Keeping %s because extracting failed: %s", file, e)
+        return False
+
+    if not list_files(folder):
+        LOGGER.error("Keeping %s because it doesn't contain files", file)
+        return False
+
+    return True
+
+
 # region Manager
 class ProposedConversion:
     def __init__(
@@ -165,7 +187,7 @@ class ConvertersManager:
 
             target_format (str): The file type that it converts _to_. The value
                 is the extension in lowercase without the dot-prefix
-                (e.g. 'cbr').
+                (e.g. 'cbz').
 
             supports_32bit (bool, optional): Whether the converter works on
                 32bit systems.
@@ -305,49 +327,6 @@ def zip_to_cbz(file: str) -> List[str]:
     return [target]
 
 
-@ConvertersManager.register_converter("zip", "rar", supports_32bit=False)
-def zip_to_rar(file: str) -> List[str]:
-    volume_id = FilesDB.volume_of_file(file)
-    if not volume_id:
-        # File not matched to volume
-        return [file]
-
-    volume_folder = Volume(volume_id).vd.folder
-    with TemporaryDirectory(dir=volume_folder, prefix=".inkwell-") as temp_dir:
-        with ZipFile(file, 'r') as zip:
-            zip.extractall(temp_dir)
-
-        target_file = splitext(file)[0] + '.rar'
-        result = run_rar([
-            'a', # Add files to archive
-            '-ep', # Exclude paths from names
-            '-inul', # Disable all messages
-            target_file, # Target filename of created archive
-            temp_dir # Source folder
-        ])
-
-    if result.returncode != 0 or not isfile(target_file):
-        LOGGER.error(f"Failed to rar up files: Error {result.returncode}")
-        if isfile(target_file):
-            delete_file_folder(target_file)
-        return [file]
-
-    delete_file_folder(file)
-    delete_empty_parent_folders(dirname(file), volume_folder)
-
-    return [target_file]
-
-
-@ConvertersManager.register_converter("zip", "cbr", supports_32bit=False)
-def zip_to_cbr(file: str) -> List[str]:
-    rar_file = zip_to_rar(file)[0]
-    if rar_file == file:
-        # File not matched to volume
-        return [file]
-    cbr_file = rar_to_cbr(rar_file)
-    return cbr_file
-
-
 @ConvertersManager.register_converter("zip", "folder")
 def zip_to_folder(file: str) -> List[str]:
     volume_id = FilesDB.volume_of_file(file)
@@ -360,8 +339,8 @@ def zip_to_folder(file: str) -> List[str]:
         temp_dir = join(temp_dir, splitext(basename(file))[0])
         create_folder(temp_dir)
 
-        with ZipFile(file, 'r') as zip:
-            zip.extractall(temp_dir)
+        if not _extract_archive(file, temp_dir):
+            return [file]
 
         resulting_files = extract_files_from_folder(
             temp_dir,
@@ -393,38 +372,13 @@ def cbz_to_zip(file: str) -> List[str]:
     return [target]
 
 
-@ConvertersManager.register_converter("cbz", "rar", supports_32bit=False)
-def cbz_to_rar(file: str) -> List[str]:
-    return zip_to_rar(file)
-
-
-@ConvertersManager.register_converter("cbz", "cbr", supports_32bit=False)
-def cbz_to_cbr(file: str) -> List[str]:
-    rar_file = zip_to_rar(file)[0]
-    if rar_file == file:
-        # File not matched to volume
-        return [file]
-    cbr_file = rar_to_cbr(rar_file)
-    return cbr_file
-
-
 @ConvertersManager.register_converter("cbz", "folder")
 def cbz_to_folder(file: str) -> List[str]:
     return zip_to_folder(file)
 
 
 # region RAR
-@ConvertersManager.register_converter("rar", "cbr")
-def rar_to_cbr(file: str) -> List[str]:
-    target = splitext(file)[0] + '.cbr'
-    rename_file(
-        file,
-        target
-    )
-    return [target]
-
-
-@ConvertersManager.register_converter("rar", "zip", supports_32bit=False)
+@ConvertersManager.register_converter("rar", "zip")
 def rar_to_zip(file: str) -> List[str]:
     volume_id = FilesDB.volume_of_file(file)
     if not volume_id:
@@ -433,25 +387,8 @@ def rar_to_zip(file: str) -> List[str]:
 
     volume_folder = Volume(volume_id).vd.folder
     with TemporaryDirectory(dir=volume_folder, prefix=".inkwell-") as temp_dir:
-        result = run_rar([
-            'x', # Extract files with full path
-            '-inul', # Disable all messages
-            file, # Source archive file
-            temp_dir # Target folder to extract into
-        ])
-
-        if result.returncode != 0 or not list_files(temp_dir):
-            LOGGER.error(f"Failed to unrar files: Error {result.returncode}")
+        if not _extract_archive(file, temp_dir):
             return [file]
-
-        # Files that are put in a ZIP file have to have a minimum last
-        # modification time.
-        for f in list_files(temp_dir):
-            if getmtime(f) <= Constants.ZIP_MIN_MOD_TIME:
-                utime(
-                    f,
-                    (Constants.ZIP_MIN_MOD_TIME, Constants.ZIP_MIN_MOD_TIME)
-                )
 
         target_file = splitext(file)[0] + '.zip'
         create_zip_archive(temp_dir, target_file)
@@ -462,7 +399,7 @@ def rar_to_zip(file: str) -> List[str]:
     return [target_file]
 
 
-@ConvertersManager.register_converter("rar", "cbz", supports_32bit=False)
+@ConvertersManager.register_converter("rar", "cbz")
 def rar_to_cbz(file: str) -> List[str]:
     zip_file = rar_to_zip(file)[0]
     if zip_file == file:
@@ -472,7 +409,7 @@ def rar_to_cbz(file: str) -> List[str]:
     return cbz_file
 
 
-@ConvertersManager.register_converter("rar", "folder", supports_32bit=False)
+@ConvertersManager.register_converter("rar", "folder")
 def rar_to_folder(file: str) -> List[str]:
     volume_id = FilesDB.volume_of_file(file)
     if not volume_id:
@@ -484,12 +421,8 @@ def rar_to_folder(file: str) -> List[str]:
         temp_dir = join(temp_dir, splitext(basename(file))[0])
         create_folder(temp_dir)
 
-        run_rar([
-            'x', # Extract files with full path
-            '-inul', # Disable all messages
-            file, # Source archive file
-            temp_dir # Target folder to extract into
-        ])
+        if not _extract_archive(file, temp_dir):
+            return [file]
 
         resulting_files = extract_files_from_folder(
             temp_dir,
@@ -511,22 +444,12 @@ def rar_to_folder(file: str) -> List[str]:
 
 
 # region CBR
-@ConvertersManager.register_converter("cbr", "rar")
-def cbr_to_rar(file: str) -> List[str]:
-    target = splitext(file)[0] + '.rar'
-    rename_file(
-        file,
-        target
-    )
-    return [target]
-
-
-@ConvertersManager.register_converter("cbr", "zip", supports_32bit=False)
+@ConvertersManager.register_converter("cbr", "zip")
 def cbr_to_zip(file: str) -> List[str]:
     return rar_to_zip(file)
 
 
-@ConvertersManager.register_converter("cbr", "cbz", supports_32bit=False)
+@ConvertersManager.register_converter("cbr", "cbz")
 def cbr_to_cbz(file: str) -> List[str]:
     zip_file = rar_to_zip(file)[0]
     if zip_file == file:

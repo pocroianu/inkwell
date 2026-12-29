@@ -34,6 +34,8 @@ function saveSettings(api_key) {
 	document.querySelector('#proxy-username-input').classList.remove('error-input');
 	document.querySelector('#proxy-password-input').classList.remove('error-input');
 	document.querySelector('#cv-input').classList.remove('error-input');
+	document.querySelector('#auth-toggle').classList.remove('error-input');
+	document.querySelector('#password-input').classList.remove('error-input');
 	document.querySelector("#flaresolverr-input").classList.remove('error-input');
 	document.querySelector("#db-backup-folder-input").classList.remove("error-input");
 
@@ -102,6 +104,14 @@ function saveSettings(api_key) {
 			document.querySelector("#flaresolverr-input").classList.add('error-input');
 
 		else if (
+			json.error === "InvalidKeyValue"
+			&& json.result.key === "auth_password"
+		) {
+			document.querySelector('#auth-toggle').classList.add('error-input');
+			document.querySelector('#password-input').classList.add('error-input');
+		}
+
+		else if (
 			json.error === "FolderNotFound"
 		)
 			document.querySelector("#db-backup-folder-input").classList.add("error-input");
@@ -116,7 +126,8 @@ function generateApiKey(api_key) {
 	.then(response => response.json())
 	.then(json => {
 		setLocalStorage({'api_key': json.result.api_key});
-		document.querySelector('#api-input').innerText = json.result.api_key;
+		// The old key is used by everything on the page
+		window.location.reload();
 	});
 };
 
@@ -127,8 +138,10 @@ usingApiKey()
 	fillSettings(api_key);
 	document.querySelector('#save-button').onclick = e => saveSettings(api_key);
 	document.querySelector('#generate-api').onclick = e => generateApiKey(api_key);
-	document.querySelector('#download-logs-button').href =
-		`${url_base}/api/system/logs?api_key=${api_key}`;
+	document.querySelector('#download-logs-button').onclick = e => {
+		e.preventDefault();
+		downloadFile('/system/logs', api_key, 'Inkwell_log.txt');
+	};
 });
 
 document.querySelector('#theme-input').onchange = e => {

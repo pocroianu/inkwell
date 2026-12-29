@@ -10,10 +10,7 @@
 	<link rel="stylesheet" href="{{ url_for('static', filename='css/general.css') }}">
 	<link rel="stylesheet" href="{{ url_for('static', filename='css/page_not_found.css') }}">
 
-	<script>
-		if (JSON.parse(localStorage.getItem('inkwell') || {'theme': 'light'})['theme'] === 'dark')
-			document.querySelector(':root').classList.add('dark-mode');
-	</script>
+	<script src="{{ url_for('static', filename='js/theme.js') }}"></script>
 
 	<title>Not found - Inkwell</title>
 </head>

@@ -328,6 +328,11 @@ class BaseDirectDownload(Download):
                 if not self._supports_range_header:
                     size_downloaded = 0
 
+                # Don't append to the data of the previous
+                # try if we have to start over.
+                f.seek(size_downloaded)
+                f.truncate()
+
                 with self._fetch_pure_link(start_byte=size_downloaded) as r:
                     self.__r = r
                     try:

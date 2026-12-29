@@ -4,8 +4,9 @@ from datetime import datetime
 from html import unescape
 from typing import Any, List, Union
 from urllib.parse import unquote
-from xml.etree import ElementTree
+from xml.etree.ElementTree import Element  # nosec B405 # only for typing
 
+from defusedxml import ElementTree
 from requests import RequestException
 
 from backend.base.custom_exceptions import ClientNotWorking, CredentialInvalid
@@ -37,7 +38,7 @@ class TorznabIndexer(BaseIndexerClient):
 
     def __process_item(
         self,
-        item: ElementTree.Element
+        item: Element
     ) -> Union[SearchResultData, None]:
         torznab_keys = {
             tor_key.attrib["name"].lower(): tor_key.attrib["value"]

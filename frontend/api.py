@@ -3,15 +3,17 @@
 from asyncio import run
 from datetime import datetime
 from io import BytesIO
-from os import remove
-from os.path import basename, splitext
-from typing import Any, Dict, List, Union
+from os.path import basename, dirname, splitext
+from tempfile import mkdtemp
+from typing import Any, Dict, List, Tuple, Union
 
 from flask import Blueprint, after_this_request, request, send_file
 
 from backend.base.custom_exceptions import (ApiKeyInvalid, InvalidDatabaseFile,
                                             InvalidKeyValue, KeyNotFound,
-                                            PasswordInvalid)
+                                            PasswordInvalid, SetupAlreadyDone,
+                                            SetupRequired,
+                                            TooManyLoginAttempts)
 from backend.base.definitions import (BlocklistReason, BlocklistReasonID,
                                       Constants, CredentialData,
                                       CredentialSource, DownloadService,
@@ -21,9 +23,11 @@ from backend.base.definitions import (BlocklistReason, BlocklistReasonID,
                                       LibrarySorting, MonitorScheme,
                                       SpecialVersion, StartType, StatusType,
                                       VolumeData)
-from backend.base.files import folder_path
-from backend.base.helpers import hash_credential, return_api
+from backend.base.files import delete_file_folder
+from backend.base.helpers import return_api
 from backend.base.logging import LOGGER, get_log_file_contents
+from backend.base.security import (LoginRateLimiter, get_client_ip,
+                                   sanitize_html)
 from backend.features.download_queue import (DownloadHandler,
                                              delete_download_history,
                                              get_download_history)
@@ -51,9 +55,11 @@ from backend.implementations.naming import (generate_volume_folder_name,
 from backend.implementations.remote_mapping import RemoteMappings
 from backend.implementations.root_folders import RootFolders
 from backend.implementations.volumes import Library, delete_issue_file
+from backend.internals.db import DBConnection
 from backend.internals.db_backup_import import (create_database_copy,
                                                 get_backup, get_backups,
-                                                import_db, import_db_backup)
+                                                get_upload_filepath, import_db,
+                                                import_db_backup)
 from backend.internals.db_models import FilesDB
 from backend.internals.server import Server, StartTypeHandlers
 from backend.internals.settings import Settings, get_about_data
@@ -94,10 +100,6 @@ def extract_key(request, key: str, check_existence: bool = True) -> Any:
                 else:
                     Library.get_issue(value)
             except (ValueError, TypeError):
-                raise InvalidKeyValue(key, value)
-
-        elif key == 'api_key':
-            if not value or value != Settings().sv.api_key:
                 raise InvalidKeyValue(key, value)
 
         elif key == 'sort':
@@ -170,18 +172,29 @@ def extract_key(request, key: str, check_existence: bool = True) -> Any:
 
 
 # region Authentication
+login_rate_limiter = LoginRateLimiter()
+
+PUBLIC_ENDPOINTS = ('api.api_auth', 'api.api_auth_setup', 'api.api_public')
+"The endpoints that don't require an API key"
+
+
 def auth():
     if not request.path.endswith('/cover'):
         LOGGER.debug(f'{request.method} {request.path}')
 
-    if request.path not in (
-        f'{Constants.API_PREFIX}/auth',
-        f'{Constants.API_PREFIX}/public'
-    ):
-        try:
-            extract_key(request, 'api_key')
-        except (KeyNotFound, InvalidKeyValue):
+    if request.endpoint not in PUBLIC_ENDPOINTS:
+        settings = Settings()
+        if settings.is_setup_required():
+            raise SetupRequired()
+
+        if not settings.is_api_key_valid(
+            request.headers.get('X-Api-Key') or request.args.get('api_key')
+        ):
             raise ApiKeyInvalid()
+
+    if request.endpoint == 'api.api_public':
+        # Not a sign that the user has access: could be a health check
+        return
 
     StartTypeHandlers.diffuse_timer(StartType.RESTART_HOSTING_CHANGES)
     StartTypeHandlers.diffuse_timer(StartType.RESTART_DB_CHANGES)
@@ -191,38 +204,77 @@ def auth():
 
 @api.before_request
 def api_before_request() -> None:
+    if request.endpoint == 'api.api_database':
+        request.max_content_length = Constants.MAX_DB_UPLOAD_SIZE
+
     auth()
     return
 
 
+def _get_credentials() -> Tuple[str, str]:
+    """Get the username and password from the body of the request.
+
+    Raises:
+        InvalidKeyValue: The values are not strings.
+
+    Returns:
+        Tuple[str, str]: The username and password. Empty strings if not given.
+    """
+    data = request.get_json()
+    if not isinstance(data, dict):
+        raise InvalidKeyValue('body', '')
+
+    username = data.get('username') or ''
+    password = data.get('password') or ''
+    for key, value in (('username', username), ('password', password)):
+        if not isinstance(value, str) or len(value) > 1024:
+            raise InvalidKeyValue(key, '')
+
+    return username, password
+
+
 @api.route('/auth', methods=['POST'])
 def api_auth():
-    settings = Settings().get_settings()
+    settings = Settings()
+    ip = get_client_ip(request.environ)
 
-    ip = request.environ.get('HTTP_X_FORWARDED_FOR', request.remote_addr)
+    if settings.is_setup_required():
+        raise SetupRequired()
 
-    if settings.auth_password:
-        username_correct = True
-        if settings.auth_username:
-            given_username = request.get_json().get('username') or ''
-            hashed_username = hash_credential(
-                settings.auth_salt,
-                given_username
-            )
-            username_correct = hashed_username == settings.auth_username
+    if settings.sv.auth_password:
+        username, password = _get_credentials()
+        if not password:
+            # The UI does this to find out if a password is needed
+            raise PasswordInvalid()
 
-        given_password = request.get_json().get('password') or ''
-        hashed_password = hash_credential(
-            settings.auth_salt,
-            given_password
-        )
-        password_correct = hashed_password == settings.auth_password
+        retry_after = login_rate_limiter.register_attempt(ip)
+        if retry_after:
+            LOGGER.warning('Too many login attempts from %s', ip)
+            raise TooManyLoginAttempts(retry_after)
 
-        if not (username_correct and password_correct):
-            raise PasswordInvalid
+        if not settings.check_auth(username, password):
+            raise PasswordInvalid()
 
-    LOGGER.info(f'Login attempt successful from {ip}')
-    return return_api({'api_key': settings.api_key})
+        login_rate_limiter.clear(ip)
+
+    LOGGER.info('Login attempt successful from %s', ip)
+    return return_api({'api_key': settings.sv.api_key})
+
+
+@api.route('/auth/setup', methods=['POST'])
+def api_auth_setup():
+    settings = Settings()
+    if settings.sv.auth_password:
+        raise SetupAlreadyDone()
+
+    username, password = _get_credentials()
+    regenerate_api_key = request.get_json().get('regenerate_api_key', True)
+    if not isinstance(regenerate_api_key, bool):
+        raise InvalidKeyValue('regenerate_api_key', regenerate_api_key)
+
+    settings.setup_auth(username, password, regenerate_api_key)
+    LOGGER.info('Setup done from %s', get_client_ip(request.environ))
+    return return_api({'api_key': settings.sv.api_key}, code=201)
 
 
 @api.route('/auth/check', methods=['POST'])
@@ -232,17 +284,19 @@ def api_auth_check():
 
 @api.route('/public', methods=['GET'])
 def api_public():
-    settings = Settings().get_settings()
+    settings = Settings()
 
-    if settings.auth_username and settings.auth_password:
+    if settings.sv.auth_username and settings.sv.auth_password:
         authentication_method = 2
-    elif settings.auth_password:
+    elif settings.sv.auth_password:
         authentication_method = 1
     else:
         authentication_method = 0
 
     result = {
-        'authentication_method': authentication_method
+        'authentication_method': authentication_method,
+        'setup_required': settings.is_setup_required(),
+        'min_password_length': Constants.MIN_PASSWORD_LENGTH
     }
 
     return return_api(result)
@@ -410,13 +464,17 @@ def api_restart():
 @api.route('/system/database', methods=['GET', 'POST'])
 def api_database():
     if request.method == "GET":
-        filepath = create_database_copy(folder_path('db'))
+        # Separate folder, to not touch the backups which have the same name
+        temp_folder = mkdtemp(
+            prefix='.inkwell-', dir=dirname(DBConnection.default_file)
+        )
 
         @after_this_request
         def remove_file(response):
-            remove(filepath)
+            delete_file_folder(temp_folder)
             return response
 
+        filepath = create_database_copy(temp_folder)
         return send_file(
             filepath,
             mimetype="application/x-sqlite3",
@@ -445,7 +503,7 @@ def api_database():
 
         copy_hosting_settings = request.form["copy_hosting_settings"] == "true"
 
-        save_path = folder_path("db", "Inkwell_upload.db")
+        save_path = get_upload_filepath()
         db_file.save(save_path)
 
         import_db(save_path, copy_hosting_settings)
@@ -846,7 +904,9 @@ def api_library_import():
         if (
             not isinstance(data, list)
             or not all(
-                isinstance(e, dict) and 'filepath' in e and 'id' in e
+                isinstance(e, dict)
+                and isinstance(e.get('filepath'), str)
+                and isinstance(e.get('id'), int)
                 for e in data
             )
         ):
@@ -939,6 +999,8 @@ def api_volumes():
             raise InvalidKeyValue('monitor_new_issues', monitor_new_issues)
 
         volume_folder = data.get('volume_folder') or None
+        if not isinstance(volume_folder, (str, type(None))):
+            raise InvalidKeyValue('volume_folder', volume_folder)
 
         auto_search = data.get('auto_search', True)
         if not isinstance(auto_search, bool):
@@ -979,6 +1041,10 @@ def api_volume(id: int):
 
     if request.method == 'GET':
         volume_info = volume.get_public_data()
+        # Could be stored before descriptions were sanitised when fetching
+        volume_info['description'] = sanitize_html(
+            volume_info['description'] or ''
+        )
         return return_api(volume_info)
 
     elif request.method == 'PUT':
@@ -988,6 +1054,10 @@ def api_volume(id: int):
             volume.change_root_folder(edit_info['root_folder'])
 
         if 'volume_folder' in edit_info:
+            if not isinstance(edit_info['volume_folder'], (str, type(None))):
+                raise InvalidKeyValue(
+                    'volume_folder', edit_info['volume_folder']
+                )
             volume.change_volume_folder(edit_info['volume_folder'])
 
         if 'monitoring_scheme' in edit_info:
@@ -1008,7 +1078,7 @@ def api_volume(id: int):
             k: v
             for k, v in edit_info.items()
             if k not in ('root_folder', 'volume_folder', 'monitoring_scheme')
-        })
+        }, from_public=True)
         return return_api(None)
 
     else: # DELETE
@@ -1032,13 +1102,15 @@ def api_issues(id: int):
 
     if request.method == 'GET':
         result = issue.get_data()
+        # Could be stored before descriptions were sanitised when fetching
+        result.description = sanitize_html(result.description or '')
         return return_api(result)
 
     else: # PUT
         edit_info: dict = request.get_json()
         monitored = edit_info.get('monitored')
         if monitored is not None:
-            issue.update({'monitored': monitored})
+            issue.update({'monitored': monitored}, from_public=True)
 
         result = issue.get_data()
         return return_api(result)

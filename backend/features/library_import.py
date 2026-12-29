@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 
 from asyncio import run
-from glob import glob
+from glob import glob, has_magic
 from itertools import chain
 from os.path import abspath, basename, dirname, isfile, join
 from re import IGNORECASE, compile
@@ -280,6 +280,16 @@ def propose_library_import(
     }
 
     if folder_filter:
+        fixed_part = folder_filter
+        while has_magic(fixed_part):
+            fixed_part = dirname(fixed_part)
+        if not any(
+            folder_is_inside_folder(r, fixed_part)
+            for r in root_folders
+        ):
+            # Don't search through folders that aren't allowed anyway
+            raise InvalidKeyValue('folder_filter', folder_filter)
+
         scan_folders = set((
             f
             for f in glob(folder_filter, recursive=True)
@@ -387,6 +397,7 @@ def import_library(
             Defaults to False.
 
     Raises:
+        InvalidKeyValue: A file is not inside a root folder.
         CredentialInvalid: The API key of the metadata source is invalid.
         MetadataSourceNotWorking: Something went wrong contacting the
             metadata source.
@@ -395,10 +406,20 @@ def import_library(
 
     cvid_to_filepath: Dict[int, List[str]] = {}
     for m in matches:
-        cvid_to_filepath.setdefault(m['id'], []).append(m['filepath'])
+        # Resolve any '..', such that the check below can't be tricked
+        cvid_to_filepath.setdefault(m['id'], []).append(abspath(m['filepath']))
     LOGGER.debug(f'id_to_filepath: {cvid_to_filepath}')
 
     root_folders = RootFolders().get_all()
+    for files in cvid_to_filepath.values():
+        for file in files:
+            if not any(
+                folder_is_inside_folder(rf.folder, file)
+                for rf in root_folders
+            ):
+                # Files get moved, so only allow files in the library
+                raise InvalidKeyValue('filepath', file)
+
     for cv_id, files in cvid_to_filepath.items():
         # Find root folder that media is in
         for root_folder in root_folders:
@@ -408,8 +429,11 @@ def import_library(
             continue
 
         lcf = common_folder(files)
-        if not rename_files and force_suffix(lcf) == root_folder.folder:
-            # Back out. Volume folder will be equal to root folder.
+        if not rename_files and (
+            force_suffix(lcf) == root_folder.folder
+            or not folder_is_inside_folder(root_folder.folder, lcf)
+        ):
+            # Back out. Volume folder will be equal to, or outside, root folder.
             continue
 
         volume_already_added = False
