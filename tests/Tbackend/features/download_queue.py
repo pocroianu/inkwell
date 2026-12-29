@@ -24,6 +24,8 @@ from backend.implementations.download_clients.DDL import DDLDownload
 from backend.implementations.download_clients.Torrent import TorrentDownload
 from backend.implementations.external_client_manager import (
     BaseTorrentClient, ExternalClients)
+from backend.implementations.indexer_clients.torrent.Torznab import \
+    TorznabIndexer
 from backend.implementations.remote_mapping import RemoteMappings
 from backend.implementations.torrent_file import parse_torrent, public_links
 from backend.internals.db import commit, get_db
@@ -1099,10 +1101,29 @@ class magnet_links(QueueTestCase):
         self.assert_refused(self.magnet)
         self.assert_refused('magnet:?xt=urn:btih:' + 'a' * 40)
 
+    def test_link_not_on_indexer(self):
+        """Can be tried again directly after changing the URL"""
+        link = self.indexer.url + '/1/download?apikey=example'
+        with patch.object(TorznabIndexer, 'get_indexer_data') as data:
+            data.return_value = {'url': 'http://127.0.0.1:9'}
+            with self.assertRaises(EnqueuingDownloadFailure) as cm:
+                self.grab_link(link)
+            self.assertEqual(cm.exception.reason, EDFR.LINK_NOT_ON_INDEXER)
+            self.assertEqual(self.indexer.requests, [])
+
+            self.torrent_reply = (302, {'Location': self.magnet}, b'')
+            data.return_value = {'url': self.indexer.url}
+            with self.assertRaises(EnqueuingDownloadFailure) as cm:
+                self.grab_link(link)
+            self.assertEqual(cm.exception.reason, EDFR.MAGNET_NOT_PUBLIC)
+
     def test_redirect_to_magnet(self):
         self.torrent_reply = (302, {'Location': self.magnet}, b'')
         link = self.indexer.url + '/dl?apikey=example'
-        self.assert_refused(link)
+        with self.assertLogs('Inkwell', 'WARNING') as logs:
+            self.assert_refused(link)
+        # Say what the indexer has to report
+        self.assertIn('type="public"', '\n'.join(logs.output))
         self.assertEqual(len(self.indexer.requests), 1)
 
         # Known after searching (again)

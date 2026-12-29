@@ -14,7 +14,7 @@ from re import compile
 from socket import SOCK_STREAM, getaddrinfo
 from threading import Lock
 from time import monotonic, time
-from typing import Any, Collection, Dict, List, Tuple, Union
+from typing import Any, Collection, Dict, List, Set, Tuple, Union
 from urllib.parse import parse_qs, urljoin, urlsplit
 
 from requests import (PreparedRequest, RequestException, Response,
@@ -66,10 +66,20 @@ NAT64_NETWORK = IPv6Network('64:ff9b::/96')
 "The IPv6 addresses that have an IPv4 address at the end"
 
 bencode_int_regex = compile(rb'-?\d+')
+# Of Prowlarr and Jackett
+indexer_link_regex = compile(r'/\d+/download/?$|/dl/[^/]+/?$')
 
 
 class InvalidTorrent(ValueError):
     "The data is not a (supported) torrent file"
+
+
+class HostNotResolved(InvalidTorrent):
+    "The torrent is on a host of which the address can't be found"
+
+
+class HostNotAllowed(InvalidTorrent):
+    "The torrent is on an internal host that isn't the indexer"
 
 
 # region Parsing
@@ -476,32 +486,128 @@ def _is_public_address(address: str) -> bool:
     return ip.is_global and not ip.is_multicast
 
 
-def _resolve_public_host(host: str, port: int) -> str:
+def _get_endpoint(url: str) -> Tuple[str, int]:
+    """Get the host and port that a URL leads to.
+
+    Args:
+        url (str): The normalised URL.
+
+    Raises:
+        ValueError: The URL is not valid.
+
+    Returns:
+        Tuple[str, int]: The host and port.
+    """
+    parts = urlsplit(url)
+    return (
+        (parts.hostname or '').lower(),
+        parts.port or (443 if parts.scheme == 'https' else 80)
+    )
+
+
+def _get_trusted_endpoints(
+    indexer_url: Union[str, None]
+) -> Set[Tuple[str, int]]:
+    """Get the hosts and ports that are trusted because the user configured them.
+
+    Args:
+        indexer_url (Union[str, None]): The URL of the indexer.
+
+    Returns:
+        Set[Tuple[str, int]]: The hosts and ports.
+    """
+    if not indexer_url:
+        return set()
+    try:
+        host, port = _get_endpoint(_normalise_url(indexer_url))
+    except (RequestException, ValueError):
+        return set()
+
+    result = {(host, port)}
+    if port == 80:
+        # A proxy could redirect to HTTPS
+        result.add((host, 443))
+    return result
+
+
+def _resolve_host(host: str, port: int) -> List[str]:
+    return [
+        str(info[4][0])
+        for info in getaddrinfo(host, port, type=SOCK_STREAM)
+    ]
+
+
+def _resolve_allowed_host(
+    host: str,
+    port: int,
+    trusted_endpoints: Collection[Tuple[str, int]]
+) -> str:
     """Get the IP address of a host. The connection should be made to this
     address, as the host could resolve to something else the next time.
 
     Args:
         host (str): The host name or IP address.
         port (int): The port.
+        trusted_endpoints (Collection[Tuple[str, int]]): The hosts and ports
+            that are allowed whatever their address is, also when this is
+            another name for one of those.
 
     Raises:
-        InvalidTorrent: The host can't be resolved or isn't public.
+        HostNotResolved: The host can't be resolved.
+        HostNotAllowed: The host isn't public nor trusted.
 
     Returns:
         str: The IP address.
     """
     try:
-        addresses = [
-            str(info[4][0])
-            for info in getaddrinfo(host, port, type=SOCK_STREAM)
-        ]
-        is_public = all(_is_public_address(a) for a in addresses)
+        addresses = _resolve_host(host, port)
+        if addresses and all(map(_is_public_address, addresses)):
+            return addresses[0]
     except (OSError, ValueError):
-        raise InvalidTorrent("Host of redirect can't be resolved") from None
+        raise HostNotResolved("Host can't be resolved") from None
 
-    if not addresses or not is_public:
-        raise InvalidTorrent("Redirect to a host that is not public")
-    return addresses[0]
+    for trusted_host, trusted_port in trusted_endpoints:
+        if port != trusted_port:
+            continue
+        try:
+            trusted_addresses = _resolve_host(trusted_host, trusted_port)
+        except (OSError, ValueError):
+            continue
+        for address in addresses:
+            if address in trusted_addresses:
+                return address
+
+    raise HostNotAllowed("Host is not public")
+
+
+def _is_probably_indexer(url: str, indexer_url: str) -> bool:
+    """Whether a link that isn't allowed probably is for the indexer, but with
+    another address than the one that is configured.
+
+    Args:
+        url (str): The link.
+        indexer_url (str): The URL of the indexer.
+
+    Returns:
+        bool: Whether that is the case.
+    """
+    try:
+        port = _get_endpoint(url)[1]
+        is_same_port = port not in (80, 443) and any(
+            port == trusted_port
+            for _, trusted_port in _get_trusted_endpoints(indexer_url)
+        )
+        return is_same_port or (
+            indexer_link_regex.search(urlsplit(url).path) is not None
+        )
+    except ValueError:
+        return False
+
+
+def _get_origin(url: str) -> str:
+    "The part of the URL that doesn't have secrets, to show to the user"
+    parts = urlsplit(url)
+    return f"{parts.scheme}://{parts.netloc.rpartition('@')[2]}"
 
 
 def _normalise_url(url: str) -> str:
@@ -525,18 +631,19 @@ def _normalise_url(url: str) -> str:
 def _request(
     session: RSession,
     url: str,
-    trusted_hosts: Collection[str]
+    trusted_endpoints: Collection[Tuple[str, int]]
 ) -> Response:
     """Make a request, only if the host is trusted or on the public internet.
 
     Args:
         session (RSession): The session to make the request with.
         url (str): The normalised URL.
-        trusted_hosts (Collection[str]): The hosts that are allowed whatever
-            their address is.
+        trusted_endpoints (Collection[Tuple[str, int]]): The hosts and ports
+            that are allowed whatever their address is.
 
     Raises:
-        InvalidTorrent: Not allowed to connect to the host.
+        HostNotResolved: The host can't be resolved.
+        HostNotAllowed: Not allowed to connect to the host.
         RequestException: Connection failed.
 
     Returns:
@@ -549,14 +656,12 @@ def _request(
     }
 
     parts = urlsplit(url)
-    host = (parts.hostname or '').lower()
-    if host in trusted_hosts:
+    host, port = _get_endpoint(url)
+    if (host, port) in trusted_endpoints:
         session.mount('https://', HTTPAdapter())
         return session.get(url, **options)
 
-    address = _resolve_public_host(
-        host, parts.port or (443 if parts.scheme == 'https' else 80)
-    )
+    address = _resolve_allowed_host(host, port, trusted_endpoints)
     credentials, separator, netloc = parts.netloc.rpartition('@')
     address = f'[{address}]' if ':' in address else address
     if parts.port:
@@ -579,7 +684,7 @@ def _request(
 
 def fetch_torrent(
     url: str,
-    indexer_host: Union[str, None] = None
+    indexer_url: Union[str, None] = None
 ) -> Union[TorrentFile, str]:
     """Fetch a .torrent file. Makes exactly one attempt, because repeating a
     failed request can hurt the account on a private tracker.
@@ -588,9 +693,9 @@ def fetch_torrent(
         url (str): The HTTP(S) URL to the torrent file, or to something that
             redirects to one or to a magnet link.
 
-        indexer_host (Union[str, None], optional): The host of the indexer.
-            Redirects are only followed to this host, to the host of the URL
-            and to hosts on the public internet.
+        indexer_url (Union[str, None], optional): The URL of the indexer, as
+            configured by the user. Requests are only made to the host and port
+            in there and to hosts on the public internet.
             Defaults to None.
 
     Raises:
@@ -603,7 +708,7 @@ def fetch_torrent(
     """
     # Not the Session from helpers as that one retries, logs the full URL on
     # failure and reads the complete body of error responses.
-    trusted_hosts = {(indexer_host or '').lower()} - {''}
+    trusted_endpoints = _get_trusted_endpoints(indexer_url)
     with RSession() as session:
         session.headers.update({"User-Agent": Constants.DEFAULT_USERAGENT})
 
@@ -614,10 +719,7 @@ def fetch_torrent(
 
             try:
                 url = _normalise_url(url)
-                if redirect_count == 0:
-                    trusted_hosts.add((urlsplit(url).hostname or '').lower())
-
-                with _request(session, url, trusted_hosts) as response:
+                with _request(session, url, trusted_endpoints) as response:
                     if response.is_redirect:
                         url = urljoin(url, response.headers['Location'])
                         if url.lower().startswith('magnet:?'):
@@ -653,6 +755,28 @@ def fetch_torrent(
                     return parse_torrent(body)
 
             except InvalidTorrent as e:
+                is_probably_indexer = (
+                    indexer_url is not None
+                    and _is_probably_indexer(url, indexer_url)
+                )
+                if redirect_count == 0 and (
+                    isinstance(e, HostNotAllowed)
+                    or isinstance(e, HostNotResolved) and is_probably_indexer
+                ):
+                    LOGGER.error(
+                        "Download link goes to %s, which isn't the address of "
+                        "the indexer (%s) nor a public address.%s",
+                        _get_origin(url), _get_origin(indexer_url or ''),
+                        " It looks like the same indexer under another address."
+                        " Change the URL of the indexer in the settings to use "
+                        "the address in the link, or use the indexer in such a "
+                        "way that its links have the address in the settings"
+                        if is_probably_indexer else ''
+                    )
+                    raise TorrentFetchFailure(
+                        EDFR.LINK_NOT_ON_INDEXER
+                    ) from None
+
                 LOGGER.warning(
                     "Response from %s is not a usable torrent: %s",
                     redact_url(url), e

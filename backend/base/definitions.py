@@ -124,6 +124,18 @@ class Constants:
     LOGIN_GLOBAL_SLOWDOWN = 1.0 # seconds
     "The time between login attempts when all clients are slowed down"
 
+    LOGIN_NEWCOMER_ATTEMPTS = 5
+    """
+    The amount of failed login attempts within the window of an address, for
+    which it isn't slowed down by the attempts of all clients together
+    """
+
+    LOGIN_NEWCOMER_SLOWDOWN = 0.2 # seconds
+    """
+    The time between login attempts of all addresses with only a few attempts,
+    when all clients are slowed down
+    """
+
     LOGIN_MAX_CONCURRENT = 2
     "Amount of passwords that are checked at the same time, as that's heavy"
 
@@ -638,6 +650,7 @@ class EnqueuingDownloadFailureReason(BaseEnum):
     LINK_BROKEN = "link_broken"
     LINK_RATE_LIMITED = "link_rate_limited"
     LINK_ACCESS_DENIED = "link_access_denied"
+    LINK_NOT_ON_INDEXER = "link_not_on_indexer"
     NO_DOWNLOAD_CLIENT_AVAILABLE = "no_download_client_available"
 
     # Torrent that contains multiple releases

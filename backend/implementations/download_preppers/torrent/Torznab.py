@@ -1,7 +1,6 @@
 # -*- coding: utf-8 -*-
 
 from typing import List, Tuple, Union
-from urllib.parse import urlsplit
 
 from backend.base.custom_exceptions import (DownloadLinkBroken,
                                             EnqueuingDownloadFailure,
@@ -88,11 +87,11 @@ class TorznabPrepper(DownloadPrepper):
             ):
                 raise EnqueuingDownloadFailure(previous_reason)
 
-        indexer_host = urlsplit(IndexerClients.get_client(
+        indexer_url = IndexerClients.get_client(
             self.indexer_id
-        ).get_indexer_data()['url']).hostname
+        ).get_indexer_data()['url']
         try:
-            result = fetch_torrent(self.link, indexer_host)
+            result = fetch_torrent(self.link, indexer_url)
             if isinstance(result, str) and not self.is_public:
                 fetch_cooldowns.set(
                     key, EDFR.MAGNET_NOT_PUBLIC, ACCESS_DENIED_COOLDOWN
@@ -115,7 +114,9 @@ class TorznabPrepper(DownloadPrepper):
                 reason = EDFR.LINK_ACCESS_DENIED
                 fetch_cooldowns.set(key, reason, ACCESS_DENIED_COOLDOWN)
 
-            else:
+            elif reason != EDFR.LINK_NOT_ON_INDEXER:
+                # In that case, the user first has to change something and the
+                # indexer wasn't bothered
                 fetch_cooldowns.set(key, reason, FETCH_FAILED_COOLDOWN)
 
             raise EnqueuingDownloadFailure(reason) from None
@@ -230,7 +231,10 @@ class TorznabPrepper(DownloadPrepper):
             # Both looking up a magnet link and adding it to a client can reveal
             # the torrent to public trackers and DHT
             LOGGER.warning(
-                "Refusing magnet link as indexer %d doesn't say it's public",
+                "Refusing magnet link as indexer %d doesn't say it's public. "
+                "The item in its search results needs a <prowlarrindexer> or "
+                "<jackettindexer> with type=\"public\", or "
+                "<type>public</type>, and no minimumratio or minimumseedtime",
                 self.indexer_id
             )
             raise EnqueuingDownloadFailure(EDFR.MAGNET_NOT_PUBLIC)
