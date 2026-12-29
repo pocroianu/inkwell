@@ -35,19 +35,32 @@ async def _get_all_new_releases() -> List[SearchResultData]:
         - timedelta(days=2)
     )
 
-    results = await gather(*(
-        indexer.discover(last_rss_sync)
-        for indexer in indexers
-    ))
+    results = await gather(
+        *(
+            indexer.discover(last_rss_sync)
+            for indexer in indexers
+        ),
+        return_exceptions=True
+    )
 
-    await gather(*(
-        indexer.shutdown()
-        for indexer in indexers
-    ))
+    await gather(
+        *(
+            indexer.shutdown()
+            for indexer in indexers
+        ),
+        return_exceptions=True
+    )
+
+    for indexer, result in zip(indexers, results):
+        if isinstance(result, BaseException):
+            LOGGER.error(
+                "RSS sync of indexer %d failed: ", indexer.id, exc_info=result
+            )
 
     return [
         download
         for result in results
+        if not isinstance(result, BaseException)
         for download in result
         if not download.get("auto_ignore", False)
     ]

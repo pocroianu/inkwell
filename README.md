@@ -14,7 +14,8 @@ repository, not to them.
 
 - **Private trackers.** Torznab indexers that give `.torrent` files work, for
   example MyAnonamouse through Prowlarr. A private torrent is never looked up on, or
-  announced to, public trackers.
+  announced to, public trackers. A magnet link is therefore only used when the indexer
+  marks the torrent as public.
 - **Seeding is protected.** With *Keep torrents seeding* (on by default), Inkwell
   only copies from a torrent. It never removes, moves or renames the torrent or its files.
 - **Careful with indexers.** Minimum time between searches, a pause after a rate

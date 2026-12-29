@@ -4,11 +4,14 @@ from asyncio import run
 from os.path import basename, dirname, join
 from threading import Event, Lock
 from typing import Any, Dict, List, Tuple, Union, cast
+from urllib.parse import parse_qs, urlsplit
 
 from magnet2torrent import FailedToFetchException, Magnet2Torrent
 
-from backend.base.custom_exceptions import DownloadLinkBroken, IssueNotFound
-from backend.base.definitions import (DownloadClientIdentifier,
+from backend.base.custom_exceptions import (ClientNotWorking,
+                                            DownloadLinkBroken, IssueNotFound)
+from backend.base.definitions import (BrokenClientReason,
+                                      DownloadClientIdentifier,
                                       DownloadService, DownloadState,
                                       DownloadType, ExternalDownload,
                                       ExternalDownloadClient)
@@ -65,6 +68,16 @@ class TorrentDownload(ExternalDownload, BaseDirectDownload):
         return self._was_in_client
 
     @property
+    def is_missing(self) -> bool:
+        "Whether the torrent is gone from the client, without us removing it"
+        return self._is_missing
+
+    @property
+    def is_storage_known(self) -> bool:
+        "Whether the client told where the files are. If not, it's a guess."
+        return self._is_storage_known
+
+    @property
     def files_copied(self) -> bool:
         "Whether the files are already imported while the torrent is seeding"
         return self._files_copied
@@ -104,7 +117,8 @@ class TorrentDownload(ExternalDownload, BaseDirectDownload):
         torrent_name: Union[str, None] = None,
         external_id: Union[str, None] = None,
         was_in_client: bool = False,
-        files_copied: bool = False
+        files_copied: bool = False,
+        is_public: bool = False
     ) -> None:
         """Prepare the download. On top of the standard arguments:
 
@@ -130,6 +144,11 @@ class TorrentDownload(ExternalDownload, BaseDirectDownload):
                 Defaults to False.
 
             files_copied (bool, optional): The files are already imported.
+                Defaults to False.
+
+            is_public (bool, optional): The indexer said that the torrent is
+                public. If not, a magnet link is never looked up nor added to
+                the client, as that could tell the public about it.
                 Defaults to False.
         """
         LOGGER.debug(
@@ -163,6 +182,8 @@ class TorrentDownload(ExternalDownload, BaseDirectDownload):
         self._torrent_file = torrent_file
         self._was_in_client = was_in_client
         self._files_copied = files_copied
+        self._is_missing = False
+        self._is_storage_known = False
 
         self._external_id: Union[str, None] = external_id
         if external_client:
@@ -175,6 +196,11 @@ class TorrentDownload(ExternalDownload, BaseDirectDownload):
         # When restoring a download, it was already determined that it's okay.
         # And the issues that a pack covers aren't always known.
         is_restored = torrent_name is not None
+        self._is_magnet_allowed = (
+            is_public
+            or is_restored
+            or download_service.value == DownloadService.GETCOMICS_TORRENT.value
+        )
         is_pack = torrent_file is not None and not isinstance(
             covered_issues, float
         )
@@ -199,7 +225,15 @@ class TorrentDownload(ExternalDownload, BaseDirectDownload):
                     pass
 
             elif download_link.lower().startswith('magnet:?'):
-                torrent_name = run(self._fetch_torrent_name())
+                params = parse_qs(urlsplit(download_link).query)
+                if self._is_magnet_allowed and params.get('tr'):
+                    torrent_name = run(self._fetch_torrent_name())
+                else:
+                    # Good enough, as the client will report the actual name
+                    torrent_name = normalize_download_link_to_filename(
+                        params.get('dn', [''])[0],
+                        settings.replace_illegal_characters
+                    ) or get_magnet_infohash(download_link)
 
         if not torrent_name:
             LOGGER.warning("Failed to get information about torrent")
@@ -228,24 +262,27 @@ class TorrentDownload(ExternalDownload, BaseDirectDownload):
 
     async def _fetch_torrent_name(self) -> Union[str, None]:
         """Get the torrent name that will be used as the folder/file name from
-        the magnet link.
+        the magnet link. Only uses the trackers in the link itself.
 
         Returns:
             Union[str, None]: The torrent name, or None if it failed to get it.
         """
         m2t = Magnet2Torrent(
             self._download_link,
-            # If the link has trackers then it's possibly for a private torrent,
-            # so don't tell others about it.
-            use_additional_trackers='&tr=' not in self._download_link
+            use_additional_trackers=False
         )
         try:
             raw_data = (await m2t.retrieve_torrent())[1]
         except FailedToFetchException:
             return None
 
+        info = get_torrent_info(raw_data)
+        if info.get(b"private") == 1:
+            LOGGER.warning("Magnet link is for a private torrent, not using it")
+            return None
+
         return normalize_download_link_to_filename(
-            get_torrent_info(raw_data)[b"name"].decode(),
+            info[b"name"].decode(),
             Settings().sv.replace_illegal_characters
         )
 
@@ -274,7 +311,15 @@ class TorrentDownload(ExternalDownload, BaseDirectDownload):
             self._external_id = existing_id
             return
 
-        self._external_id = client.add_download(
+        if self._torrent_file is None and not self._is_magnet_allowed:
+            LOGGER.warning(
+                "Not adding magnet link to the client, because it's not known "
+                "to be for a public torrent: %s",
+                self._title
+            )
+            raise ClientNotWorking(BrokenClientReason.ACCESS_DENIED)
+
+        self._external_id, self._was_in_client = client.add_download(
             self.download_link,
             RemoteMappings.local_to_remote(
                 self._external_client.id,
@@ -291,8 +336,7 @@ class TorrentDownload(ExternalDownload, BaseDirectDownload):
 
         torrent_status = self.external_client.get_download(self.external_id)
         if not torrent_status:
-            if torrent_status is None:
-                self.__set_state(DownloadState.CANCELED_STATE)
+            self._is_missing = torrent_status is None
             return
 
         self._progress = torrent_status['progress']
@@ -304,6 +348,7 @@ class TorrentDownload(ExternalDownload, BaseDirectDownload):
                 torrent_status['storage']
             )
             self._files = [storage]
+            self._is_storage_known = True
             self._download_folder = dirname(storage)
 
         self.__set_state(torrent_status['state'])

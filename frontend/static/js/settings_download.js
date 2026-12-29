@@ -47,8 +47,14 @@ function saveSettings(api_key) {
 //
 function emptyFolder(api_key) {
 	sendAPI('DELETE', '/activity/folder', api_key)
-	.then(response => {
-		document.querySelector('#empty-download-folder').innerText = 'Done';
+	.then(response => response.json())
+	.then(json => {
+		const button = document.querySelector('#empty-download-folder');
+		const kept = json.result.kept.length;
+		button.innerText = kept ? `Done, kept ${kept}` : 'Done';
+		button.title = kept
+			? "Files and folders that weren't made by Inkwell are kept, as they could belong to torrents"
+			: '';
 	})
 	.catch(e => {
 		// Not certain which files belong to torrents, so nothing is deleted

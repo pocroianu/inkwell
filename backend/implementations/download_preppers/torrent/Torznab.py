@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 
 from typing import List, Tuple, Union
+from urllib.parse import urlsplit
 
 from backend.base.custom_exceptions import (DownloadLinkBroken,
                                             EnqueuingDownloadFailure,
@@ -14,6 +15,7 @@ from backend.base.definitions import (Download, DownloadClientIdentifier,
 from backend.base.file_extraction import (extract_filename_data,
                                           refine_special_version)
 from backend.base.helpers import extract_year_from_date
+from backend.base.logging import LOGGER
 from backend.implementations.download_client_manager import DownloadClients
 from backend.implementations.download_prepper_manager import DownloadPreppers
 from backend.implementations.external_client_manager import ExternalClients
@@ -26,7 +28,8 @@ from backend.implementations.torrent_file import (ACCESS_DENIED_COOLDOWN,
                                                   TorrentFetchFailure,
                                                   TorrentFile,
                                                   fetch_cooldowns,
-                                                  fetch_torrent)
+                                                  fetch_torrent,
+                                                  public_links)
 from backend.implementations.torrent_releases import (
     clean_release_title, get_publisher_pack_reason, is_vip_release,
     pack_has_archives)
@@ -59,6 +62,7 @@ class TorznabPrepper(DownloadPrepper):
         self.volume_id = volume_id
         self.issue_id = issue_id
         self.force_match = force_match
+        self.is_public = public_links.contains(indexer_id, link)
 
         return
 
@@ -79,11 +83,21 @@ class TorznabPrepper(DownloadPrepper):
         key = f"{self.indexer_id}|{self.web_link or self.link}"
         if not self.force_match:
             previous_reason = fetch_cooldowns.get(key)
-            if previous_reason is not None:
+            if previous_reason is not None and not (
+                previous_reason == EDFR.MAGNET_NOT_PUBLIC and self.is_public
+            ):
                 raise EnqueuingDownloadFailure(previous_reason)
 
+        indexer_host = urlsplit(IndexerClients.get_client(
+            self.indexer_id
+        ).get_indexer_data()['url']).hostname
         try:
-            return fetch_torrent(self.link)
+            result = fetch_torrent(self.link, indexer_host)
+            if isinstance(result, str) and not self.is_public:
+                fetch_cooldowns.set(
+                    key, EDFR.MAGNET_NOT_PUBLIC, ACCESS_DENIED_COOLDOWN
+                )
+            return result
 
         except TorrentFetchFailure as e:
             reason = e.reason
@@ -212,6 +226,15 @@ class TorznabPrepper(DownloadPrepper):
             else:
                 link = result
 
+        if torrent is None and not self.is_public:
+            # Both looking up a magnet link and adding it to a client can reveal
+            # the torrent to public trackers and DHT
+            LOGGER.warning(
+                "Refusing magnet link as indexer %d doesn't say it's public",
+                self.indexer_id
+            )
+            raise EnqueuingDownloadFailure(EDFR.MAGNET_NOT_PUBLIC)
+
         covered_issues = self.__determine_covered_issues(torrent)
 
         try:
@@ -229,7 +252,8 @@ class TorznabPrepper(DownloadPrepper):
                 forced_match=self.force_match,
                 external_client=external_client,
                 issue_id=self.issue_id,
-                torrent_file=torrent.content if torrent else None
+                torrent_file=torrent.content if torrent else None,
+                is_public=self.is_public
             )
 
         except IssueNotFound:

@@ -587,6 +587,9 @@ class EnqueuingDownloadFailureReason(BaseEnum):
     PACK_NO_MATCHING_FILES = "pack_no_matching_files"
     PACK_NOT_INSPECTABLE = "pack_not_inspectable"
 
+    # Magnet link of a torrent that isn't known to be public
+    MAGNET_NOT_PUBLIC = "magnet_not_public"
+
 
 class DownloadLinkRejectedReason(BaseEnum):
     "The reason a download link was rejected"
@@ -1684,7 +1687,7 @@ class ExternalDownloadClient(ABC):
         target_folder: str,
         download_name: Union[str, None],
         torrent: Union[bytes, None] = None
-    ) -> str:
+    ) -> Tuple[str, bool]:
         """Add a download to the client.
 
         Args:
@@ -1703,7 +1706,8 @@ class ExternalDownloadClient(ABC):
             CredentialInvalid: Credentials are invalid.
 
         Returns:
-            str: The ID/hash of the entry in the download client.
+            Tuple[str, bool]: The ID/hash of the entry in the download client,
+                and whether the client had it already.
         """
         ...
 

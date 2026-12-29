@@ -188,6 +188,7 @@ async function testEditTorrent(api_key) {
 	const test_button = document.querySelector('#test-torrent-edit');
 	test_button.classList.remove('show-success', 'show-fail');
 	const data = {
+		id: parseInt(form.dataset.id),
 		download_type: parseInt(form.dataset.download_type || 2),
 		client_type: form.dataset.type,
 		base_url: form.querySelector('#edit-baseurl-input').value,

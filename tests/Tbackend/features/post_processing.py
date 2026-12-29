@@ -275,13 +275,10 @@ class torrent_packs(DownloadTestCase):
         pp = PostProcessorExternalCopySeeding(
             self.make_download(source, volume_id)
         )
-        with patch(
-            'backend.features.post_processing.getattr',
-            return_value=False, create=True
-        ):
-            pp.seeding()
-            self.assertTrue(exists(source))
-            pp.success()
+        self.settings(keep_torrents_seeding=False)
+        pp.seeding()
+        self.assertTrue(exists(source))
+        pp.success()
         self.assertFalse(exists(source))
         self.assertEqual(self.downloaded(volume_id), ['1'])
 

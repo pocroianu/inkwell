@@ -2,7 +2,7 @@
 
 from base64 import b64encode
 from random import randint
-from typing import Any, Collection, Dict, Union
+from typing import Any, Collection, Dict, Tuple, Union
 
 from requests import Response
 from requests.exceptions import RequestException
@@ -258,7 +258,7 @@ class Transmission(BaseTorrentClient):
         target_folder: str,
         download_name: Union[str, None],
         torrent: Union[bytes, None] = None
-    ) -> str:
+    ) -> Tuple[str, bool]:
         params: Dict[str, Any] = {
             "paused": False,
             "download_dir": target_folder
@@ -274,6 +274,7 @@ class Transmission(BaseTorrentClient):
             params["filename"] = download_link
 
         result = self.__get_result("torrent_add", params)
+        is_duplicate = not result.get("torrent_added")
         added = result.get("torrent_added") or result.get("torrent_duplicate")
         if not added or not added.get("hash_string"):
             LOGGER.error("Transmission instance refused torrent")
@@ -282,8 +283,8 @@ class Transmission(BaseTorrentClient):
             )
 
         t_hash = added["hash_string"]
-        self._track(t_hash, just_added=True)
-        return t_hash
+        self._track(t_hash)
+        return t_hash, is_duplicate
 
     def delete_download(self, download_id: str, delete_files: bool) -> None:
         self.__get_result(

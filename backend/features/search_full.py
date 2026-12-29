@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 
 from asyncio import gather, run
-from typing import Dict, List, Set, Tuple, TypedDict, TypeVar, Union
+from typing import Awaitable, Dict, List, Set, Tuple, TypedDict, TypeVar, Union
 
 from backend.base.definitions import (IndexerClient, IssueData,
                                       MatchedSearchResultData, QueryBuilder,
@@ -26,6 +26,40 @@ class IndexerTeam(TypedDict):
     query_builder: QueryBuilder
     search_action_planner: SearchActionPlanner
     query_count: int
+
+
+async def _gather_results(
+    searches: List[Awaitable[QueryResult]]
+) -> List[QueryResult]:
+    """Run searches at the same time. One that fails has no results, instead of
+    also failing the others.
+
+    Args:
+        searches (List[Awaitable[QueryResult]]): The searches.
+
+    Returns:
+        List[QueryResult]: The results, in the same order.
+    """
+    results: List[QueryResult] = []
+    for result in await gather(*searches, return_exceptions=True):
+        if isinstance(result, BaseException):
+            LOGGER.error("Search on indexer failed: ", exc_info=result)
+            result = QueryResult([], next_page_available=False)
+        results.append(result)
+    return results
+
+
+async def _shutdown_indexers(indexers: List[IndexerClient]) -> None:
+    """Shut down indexer clients, without that a failure has any influence.
+
+    Args:
+        indexers (List[IndexerClient]): The indexer clients.
+    """
+    await gather(
+        *(indexer.shutdown() for indexer in indexers),
+        return_exceptions=True
+    )
+    return
 
 
 class SearchCoordinator:
@@ -157,7 +191,7 @@ class SearchCoordinator:
             pack_years (Tuple[Union[int, None], Union[int, None]]): The first
                 and last year of what is wanted.
         """
-        searches = []
+        searches: List[Awaitable[QueryResult]] = []
         for team in teams:
             query = team["query_builder"].pack_query(
                 self.volume_data.publisher, pack_years[0]
@@ -169,7 +203,7 @@ class SearchCoordinator:
                     "total_available_variations": 1
                 }))
 
-        for query_result in await gather(*searches):
+        for query_result in await _gather_results(searches):
             for indexer_result in query_result.results:
                 key = self._get_result_key(indexer_result)
                 if key in self.found_links:
@@ -328,7 +362,7 @@ class SearchCoordinator:
                 and self.indexers[idx]["query_count"] >= max_queries
             ):
                 del actions[idx]
-                await self.indexers[idx]["indexer"].shutdown()
+                await _shutdown_indexers([self.indexers[idx]["indexer"]])
                 del self.indexers[idx]
 
         queries = [
@@ -339,10 +373,10 @@ class SearchCoordinator:
         for team in self.indexers:
             team["query_count"] += 1
 
-        result = await gather(*(
+        result = await _gather_results([
             team["indexer"].search(query)
             for query, team in zip(queries, self.indexers)
-        ))
+        ])
 
         return list(zip(queries, result))
 
@@ -459,10 +493,10 @@ class SearchCoordinator:
                 all_teams, calculated_issue_number, pack_years
             )
 
-        await gather(*(
-            indexer['indexer'].shutdown()
+        await _shutdown_indexers([
+            indexer['indexer']
             for indexer in (all_teams if self.manual else self.indexers)
-        ))
+        ])
 
         self.found_results.sort(key=lambda r: self._rank_search_result(
             r, issue_year, calculated_issue_number

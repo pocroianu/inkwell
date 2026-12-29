@@ -367,6 +367,7 @@ async function testEditIndexer(apiKey) {
 	const cat = getCategories(form.querySelector("#edit-cat-input"))
 
 	const data = {
+		id: parseInt(form.dataset.id),
 		download_type: parseInt(form.dataset.download_type),
 		client_type: form.dataset.type,
 		title: form.querySelector('#edit-title-input').value,

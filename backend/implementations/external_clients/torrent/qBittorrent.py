@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 
 from time import sleep, time
-from typing import Any, Collection, Dict, Union
+from typing import Any, Collection, Dict, Tuple, Union
 
 from requests import Response
 from requests.exceptions import RequestException
@@ -304,7 +304,7 @@ class qBittorrent(BaseTorrentClient):
         target_folder: str,
         download_name: Union[str, None],
         torrent: Union[bytes, None] = None
-    ) -> str:
+    ) -> Tuple[str, bool]:
         # (None, value) makes it a form field instead of a file
         files: Dict[str, Any] = {
             'savepath': (None, target_folder)
@@ -343,7 +343,7 @@ class qBittorrent(BaseTorrentClient):
             # Also fails when it was added already
             existing_id = self.find_torrent(torrent_ids)
             if existing_id is not None:
-                return existing_id
+                return existing_id, True
 
             LOGGER.error(
                 "qBittorrent instance refused torrent with code %d",
@@ -363,8 +363,8 @@ class qBittorrent(BaseTorrentClient):
                     break
                 sleep(1.0)
 
-        self._track(torrent_id, just_added=True)
-        return torrent_id
+        self._track(torrent_id)
+        return torrent_id, False
 
     def delete_download(self, download_id: str, delete_files: bool) -> None:
         self.__api_request(

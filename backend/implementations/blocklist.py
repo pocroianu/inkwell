@@ -7,18 +7,19 @@ from backend.base.custom_exceptions import BlocklistEntryNotFound
 from backend.base.definitions import (BlocklistEntry, BlocklistReason,
                                       BlocklistReasonID, DownloadService,
                                       GCDownloadService)
-from backend.base.helpers import redact_url
+from backend.base.helpers import get_link_identity, redact_url
 from backend.base.logging import LOGGER
 from backend.internals.db import get_db
+
+
+INDEXER_SERVICES = (DownloadService.TORRENT.value, DownloadService.USENET.value)
+"The download services of which the links contain the API key of the indexer"
 
 
 # region Get
 def _build_entry(entry: Dict[str, Any]) -> BlocklistEntry:
     download_link = entry["download_link"]
-    if entry["download_service"] in (
-        DownloadService.TORRENT.value, DownloadService.USENET.value
-    ):
-        # Contains the API key of the indexer
+    if entry["download_service"] in INDEXER_SERVICES:
         download_link = download_link and redact_url(download_link)
 
     return BlocklistEntry(**{
@@ -103,12 +104,13 @@ def blocklist_contains(link: str) -> Union[int, None]:
     result = get_db().execute("""
         SELECT id
         FROM blocklist
-        WHERE download_link = :link
+        WHERE download_link IN (:link, :identity)
             OR (web_link = :link AND download_link IS NULL)
         LIMIT 1;
         """,
         {
-            "link": link
+            "link": link,
+            "identity": get_link_identity(link)
         }
     ).exists()
     return result
@@ -193,6 +195,9 @@ def add_to_blocklist(
         if download_service is not None else
         None
     )
+    if download_link and service_value in INDEXER_SERVICES:
+        download_link = get_link_identity(download_link)
+
     id = get_db().execute("""
         INSERT INTO blocklist(
             volume_id, issue_id,

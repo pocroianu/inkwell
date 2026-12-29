@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from os import listdir
-from os.path import basename, exists, join, realpath, splitext
+from os.path import basename, exists, isdir, islink, join, realpath
+from re import compile
+from sqlite3 import OperationalError
 from time import sleep
 from typing import (TYPE_CHECKING, Any, Dict, Iterable, List, Set, Tuple,
                     Union, cast)
@@ -28,13 +30,16 @@ from backend.base.definitions import (BlocklistReason, BrokenClientReason,
                                       ExternalDownload, SeedingHandling)
 from backend.base.files import (create_folder, delete_file_folder,
                                 folder_is_inside_folder)
-from backend.base.helpers import CommaList, Singleton, redact_url
+from backend.base.helpers import (CommaList, Singleton, get_link_identity,
+                                  redact_url)
 from backend.base.logging import LOGGER
 from backend.features.post_processing import (PostProcessor,
                                               PostProcessorExternalComplete,
-                                              PostProcessorExternalCopySeeding)
+                                              PostProcessorExternalCopySeeding,
+                                              running_imports)
 from backend.implementations.blocklist import add_to_blocklist
 from backend.implementations.download_client_manager import DownloadClients
+from backend.implementations.download_clients.base import BaseDirectDownload
 from backend.implementations.download_clients.Torrent import TorrentDownload
 from backend.implementations.download_prepper_manager import DownloadPreppers
 from backend.implementations.external_client_manager import (
@@ -49,6 +54,12 @@ from backend.internals.settings import Settings
 
 if TYPE_CHECKING:
     from threading import Thread
+
+own_folder_regex = compile(
+    # Of a direct download, or of an import that is unpacking files
+    r'\.inkwell-(?:download-[0-9a-f]{32}|(?P<import>[a-z0-9_]{8}))'
+)
+"The names of the folders that we make in the download folder"
 
 
 class DownloadHandler(metaclass=Singleton):
@@ -103,12 +114,17 @@ class DownloadHandler(metaclass=Singleton):
                     'torrent_name': None,
                     'torrent_file': None
                 }
+                download_link = download.download_link
                 if isinstance(download, TorrentDownload):
                     torrent_data = {
                         'issue_id': download.issue_id,
                         'torrent_name': download.torrent_name,
                         'torrent_file': download.torrent_file
                     }
+                    if download.torrent_file is not None:
+                        # The link isn't needed anymore and has the API key of
+                        # the indexer, so don't store it
+                        download_link = get_link_identity(download_link)
 
                 download.id = cursor.execute(
                     """
@@ -131,7 +147,7 @@ class DownloadHandler(metaclass=Singleton):
                         'volume_id': download.volume_id,
                         'client_type': download.identifier.value,
                         'external_client_id': external_client_id,
-                        'download_link': download.download_link,
+                        'download_link': download_link,
                         'covered_issues': covered_issues,
                         'force_original_name': forced_match,
                         'source_type': download.download_service.value,
@@ -241,7 +257,25 @@ class DownloadHandler(metaclass=Singleton):
             downloads = prepper.get_downloads()
 
         except EnqueuingDownloadFailure as e:
-            if e.reason == EnqueuingDownloadFailureReason.WEBPAGE_BROKEN:
+            if indexer.download_type != DownloadType.DDL:
+                if e.reason == EnqueuingDownloadFailureReason.WEBPAGE_BROKEN:
+                    # The link isn't a webpage and has the API key of the indexer
+                    add_to_blocklist(
+                        web_link=web_link,
+                        web_title=title,
+                        web_sub_title=None,
+                        download_link=link,
+                        download_service=(
+                            DownloadService.TORRENT
+                            if indexer.download_type == DownloadType.TORRENT
+                            else DownloadService.USENET
+                        ),
+                        volume_id=volume_id,
+                        issue_id=issue_id,
+                        reason=BlocklistReason.LINK_BROKEN
+                    )
+
+            elif e.reason == EnqueuingDownloadFailureReason.WEBPAGE_BROKEN:
                 add_to_blocklist(
                     web_link=link,
                     web_title=prepper.web_title,
@@ -592,32 +626,95 @@ class DownloadHandler(metaclass=Singleton):
             download (ExternalDownload): The external download to run.
                 One of the entries in self.queue.
         """
-        if not self.__start_external_download(download):
-            return
-
+        is_started = is_done = False
         while True:
-            is_up_to_date = self.__update_external_download(download)
+            try:
+                if not is_started:
+                    if not self.__start_external_download(download):
+                        return
+                    is_started = True
 
-            if download.state == DownloadState.SHUTDOWN_STATE:
-                return
+                is_up_to_date = (
+                    is_done
+                    or self.__update_external_download(download)
+                )
 
-            if is_up_to_date:
-                # Setting can be changed while the download is running
-                if (
-                    isinstance(download, TorrentDownload)
-                    and download.is_protected
-                ):
-                    is_done = self.__process_protected_torrent(download)
-                else:
-                    is_done = self.__process_external_download(download)
+                if download.state == DownloadState.SHUTDOWN_STATE:
+                    return
+
+                if is_up_to_date and not is_done:
+                    is_done = self.__process_up_to_date_download(download)
 
                 if is_done:
                     self.__remove_external_download(download)
                     return
 
+            except OperationalError:
+                # E.g. database is locked. Without this thread, nothing would
+                # look after the download anymore.
+                LOGGER.exception(
+                    "Database failed while handling download %d, trying again: ",
+                    download.id
+                )
+                self.__rollback()
+                if download.state == DownloadState.SHUTDOWN_STATE:
+                    return
+                # Waiting for the event returns immediately if it's canceled
+                sleep(min(1.0, Constants.EXTERNAL_CLIENT_UPDATE_INTERVAL))
+
             download.sleep_event.wait(
                 timeout=Constants.EXTERNAL_CLIENT_UPDATE_INTERVAL
             )
+
+    @staticmethod
+    def __rollback() -> None:
+        "Forget changes that aren't committed, if the database allows it"
+        try:
+            get_db().connection.rollback()
+        except OperationalError:
+            pass
+        return
+
+    def __process_up_to_date_download(self, download: ExternalDownload) -> bool:
+        """Act on the current state of an external download.
+
+        Args:
+            download (ExternalDownload): The external download.
+
+        Returns:
+            bool: Whether we're done with the download.
+        """
+        if isinstance(download, TorrentDownload):
+            if (
+                download.is_missing
+                and download.state != DownloadState.CANCELED_STATE
+            ):
+                self.__process_missing_torrent(download)
+                return True
+
+            # Setting can be changed while the download is running
+            if download.is_protected:
+                return self.__process_protected_torrent(download)
+
+        return self.__process_external_download(download)
+
+    def __process_missing_torrent(self, download: TorrentDownload) -> None:
+        """Handle a torrent that is gone from the client. We don't know why, so
+        the files are never deleted.
+
+        Args:
+            download (TorrentDownload): The torrent.
+        """
+        LOGGER.warning(
+            "Torrent of download %d is gone from client %s. Not following it "
+            "anymore and leaving its files as they are.",
+            download.id, download.external_client.title
+        )
+        if not download.files_copied:
+            download.state = DownloadState.FAILED_STATE
+            PostProcessor(download).ctx.add_to_history()
+            commit()
+        return
 
     def __process_protected_torrent(self, download: TorrentDownload) -> bool:
         """Act on the current state of a torrent that has to stay in the client.
@@ -827,9 +924,11 @@ class DownloadHandler(metaclass=Singleton):
         Returns:
             bool: Whether the torrent is in the queue.
         """
+        link_identity = get_link_identity(link)
         for download in self.queue:
             if not (
-                link in (download.web_link, download.download_link)
+                link == download.web_link
+                or link_identity == get_link_identity(download.download_link)
                 or web_link and web_link == download.web_link
             ):
                 continue
@@ -1102,11 +1201,16 @@ class DownloadHandler(metaclass=Singleton):
         result.discard('')
         return result
 
-    def empty_download_folder(self) -> None:
+    def empty_download_folder(self) -> List[str]:
         """
         Empty the download folder of files that aren't being downloaded.
         Handy in the case that a crash left half-downloaded files behind in the
-        folder. The files of torrents that are in a client are always kept.
+        folder. Only deletes folders that were made by us. Everything else could
+        be from a torrent, even if it's not in any of the clients.
+
+        Returns:
+            List[str]: The names of the files and folders that were left alone,
+                because they weren't made by us.
 
         Raises:
             ClientNotWorking: Can't find out which files belong to torrents, so
@@ -1119,26 +1223,42 @@ class DownloadHandler(metaclass=Singleton):
 
         torrent_names = self.__get_torrent_path_parts()
 
-        files_in_queue = [
-            basename(file)
+        # List the folder before checking what is used. What is made after that,
+        # is then not in the list.
+        names = listdir(folder)
+        is_importing = bool(running_imports)
+        used_names = {
+            basename(download.private_folder)
             for download in self.queue
-            for file in download.files
-        ]
-        files_in_folder = listdir(folder)
-        ghost_files = [
-            join(folder, f)
-            for f in files_in_folder
-            if f not in files_in_queue
-            and f not in torrent_names
-            # Extension for incomplete files, and part file of torrent library
-            and splitext(f)[0] not in torrent_names
-            and not (f.startswith('.') and f.endswith('.parts'))
-        ]
+            if isinstance(download, BaseDirectDownload)
+            and download.private_folder is not None
+        }
 
-        for f in ghost_files:
-            delete_file_folder(f)
+        unknown_names: List[str] = []
+        for name in names:
+            path = join(folder, name)
+            match = own_folder_regex.fullmatch(name)
+            if (
+                match is None
+                or name in torrent_names
+                or islink(path)
+                or not isdir(path)
+            ):
+                unknown_names.append(name)
 
-        return
+            elif not (
+                name in used_names
+                or match.group('import') and is_importing
+            ):
+                delete_file_folder(path)
+
+        if unknown_names:
+            LOGGER.warning(
+                "Not deleting %d files and folders in the download folder, as "
+                "they weren't made by Inkwell and could belong to torrents: %s",
+                len(unknown_names), unknown_names
+            )
+        return unknown_names
 
 
 # region Download History

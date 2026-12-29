@@ -19,7 +19,7 @@ from bencoding import bencode
 
 from backend.implementations.indexer_throttle import indexer_throttle
 from backend.implementations.torrent_file import (fetch_cooldowns,
-                                                  parse_torrent)
+                                                  parse_torrent, public_links)
 
 Reply = Tuple[int, Dict[str, str], bytes]
 
@@ -223,11 +223,13 @@ class EnvironmentTestCase(TestCase):
             ExternalClients.instances.clear()
             indexer_throttle.reset()
             fetch_cooldowns.clear()
+            public_links.clear()
 
         self.addCleanup(close)
         ExternalClients.instances.clear()
         indexer_throttle.reset()
         fetch_cooldowns.clear()
+        public_links.clear()
 
         Settings.get_settings.cache_clear()
         clear_root_folders()

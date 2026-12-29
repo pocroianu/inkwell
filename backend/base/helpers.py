@@ -10,7 +10,7 @@ from asyncio import sleep
 from base64 import urlsafe_b64decode, urlsafe_b64encode
 from datetime import datetime
 from functools import lru_cache
-from hashlib import pbkdf2_hmac
+from hashlib import pbkdf2_hmac, sha256
 from hmac import compare_digest
 from multiprocessing.pool import Pool
 from os import cpu_count, environ, sep
@@ -1195,6 +1195,29 @@ def redact_url(url: Union[str, None]) -> str:
     if parts.query or parts.fragment:
         result += '?<REDACTED>'
     return result
+
+
+link_identity_regex = compile(r'#sha256=[0-9a-f]{64}$')
+
+
+def get_link_identity(link: str) -> str:
+    """Turn a link into something that is safe to store and show, but with which
+    the same link can still be recognised. Does nothing if it already is one.
+
+    ```
+    >>> get_link_identity("http://example.com/dl?apikey=abc&file=x")
+    'http://example.com/dl?<REDACTED>#sha256=7d2f...'
+    ```
+
+    Args:
+        link (str): The URL or magnet link.
+
+    Returns:
+        str: The identity of the link.
+    """
+    if link_identity_regex.search(link):
+        return link
+    return f'{redact_url(link)}#sha256={sha256(link.encode()).hexdigest()}'
 
 
 # region Requests

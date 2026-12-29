@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 
 from base64 import b64encode
-from typing import Any, Collection, Dict, List, Union
+from typing import Any, Collection, Dict, List, Tuple, Union
 
 from requests import Response
 from requests.exceptions import RequestException
@@ -183,7 +183,7 @@ class Deluge(BaseTorrentClient):
         target_folder: str,
         download_name: Union[str, None],
         torrent: Union[bytes, None] = None
-    ) -> str:
+    ) -> Tuple[str, bool]:
         ssn = self._get_session()
         options = {
             'download_location': target_folder,
@@ -225,15 +225,15 @@ class Deluge(BaseTorrentClient):
             # Also fails when it was added already
             existing_id = self.find_torrent(torrent_ids)
             if existing_id is not None:
-                return existing_id
+                return existing_id, True
 
             LOGGER.error("Deluge refused torrent")
             raise ClientNotWorking(
                 BrokenClientReason.FAILED_PROCESSING_RESPONSE
             )
 
-        self._track(t_hash, just_added=True)
-        return t_hash
+        self._track(t_hash)
+        return t_hash, False
 
     def delete_download(self, download_id: str, delete_files: bool) -> None:
         ssn = self._get_session()

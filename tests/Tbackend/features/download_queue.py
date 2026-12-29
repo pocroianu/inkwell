@@ -1,24 +1,33 @@
 # -*- coding: utf-8 -*-
 
 import unittest
-from os import listdir, makedirs
-from os.path import exists, join
+from os import listdir, makedirs, stat, symlink
+from os.path import dirname, exists, join
+from sqlite3 import OperationalError
+from tempfile import mkdtemp
+from threading import Event, current_thread
 from typing import Any, Dict, List, Union
 from unittest.mock import patch
 
 from backend.base.custom_exceptions import (ClientNotWorking,
                                             EnqueuingDownloadFailure)
-from backend.base.definitions import (BrokenClientReason, DownloadState,
+from backend.base.definitions import (BrokenClientReason, DownloadService,
+                                      DownloadState,
                                       EnqueuingDownloadFailureReason as EDFR)
 from backend.features.download_queue import DownloadHandler
 from backend.implementations.blocklist import (blocklist_contains,
                                               get_blocklist)
+from backend.implementations.download_clients.base import BaseDirectDownload
+from backend.implementations.download_clients.DDL import DDLDownload
 from backend.implementations.download_clients.Torrent import TorrentDownload
-from backend.implementations.external_client_manager import ExternalClients
-from backend.implementations.torrent_file import parse_torrent
+from backend.implementations.external_client_manager import (
+    BaseTorrentClient, ExternalClients)
+from backend.implementations.torrent_file import parse_torrent, public_links
 from backend.internals.db import commit, get_db
+from backend.internals.server import AddedToQueueEvent
 from tests.Tbackend.environment import (EnvironmentTestCase, FakeServer, Reply,
                                         build_torrent)
+from tests.Tbackend.library_env import comic
 
 ISSUE_FILE = 'Example Comics 001 (1939).cbz'
 
@@ -101,6 +110,51 @@ class QueueTestCase(EnvironmentTestCase):
             "SELECT * FROM download_queue;"
         ).fetchalldict()
 
+    def history(self) -> List[bool]:
+        commit()
+        return [bool(row[0]) for row in get_db().execute(
+            "SELECT success FROM download_history;"
+        ).fetchall()]
+
+    def wait_for_listings(self, count: int = 3) -> None:
+        before = len(self.client.requests)
+        self.wait_for(lambda: len(self.client.requests) > before + count)
+        return
+
+    def check_missing_torrent(self) -> None:
+        "Gone for too long, so it's a failure but the files are kept"
+        self.grab()
+        self.wait_for(lambda: self.handler.queue[0].progress == 100.0)
+        self.client.torrents.clear()
+        with patch.object(BaseTorrentClient, 'MISSING_TIMEOUT', 0.1):
+            self.wait_until_done()
+        self.assert_done()
+        self.assert_imported(False)
+        self.assertEqual(self.history(), [False])
+        self.assertEqual(self.client.deleted, [])
+        self.assertEqual(listdir(self.storage), [ISSUE_FILE])
+        self.assertIsNone(
+            get_db().execute("SELECT 1 FROM blocklist;").fetchone()
+        )
+        return
+
+    def check_temporarily_missing(self) -> None:
+        "E.g. the client restarts and doesn't have its torrents loaded yet"
+        self.grab()
+        self.wait_for(lambda: self.handler.queue[0].progress == 100.0)
+        torrents = dict(self.client.torrents)
+        self.client.torrents.clear()
+        self.wait_for_listings()
+        self.assertEqual(len(self.handler.queue), 1)
+        self.assertEqual(len(self.rows()), 1)
+        self.client.torrents.update(torrents)
+        self.assert_torrent_untouched()
+
+        self.client.torrents[self.infohash]['state'] = 'uploading'
+        self.wait_for(lambda: exists(join(self.volume_folder, ISSUE_FILE)))
+        self.wait_for(lambda: self.history() == [True])
+        return
+
     def assert_torrent_untouched(self) -> None:
         self.assertEqual(self.client.deleted, [])
         self.assertIn(self.infohash, self.client.torrents)
@@ -141,13 +195,19 @@ class keeping_torrents_seeding(QueueTestCase):
         download, = self.grab()
         self.assertNotIn('apikey', str(download))
         self.assertNotIn('apikey', str(self.handler.get_all()))
-        self.assertIn('apikey', self.rows()[0]['download_link'])
+        self.assertNotIn(
+            'apikey', str(AddedToQueueEvent(self.handler.queue[0]).get_body())
+        )
+        self.assertNotIn('apikey', str(self.rows()))
 
         self.handler.remove(download['id'], blocklist=True)
         commit()
         self.wait_until_done()
         entry, = get_blocklist()
         self.assertNotIn('apikey', str(entry))
+        self.assertNotIn('apikey', str(get_db().execute(
+            "SELECT * FROM blocklist;"
+        ).fetchalldict()))
         self.assertTrue(blocklist_contains(
             self.indexer.url + '/dl?apikey=example'
         ))
@@ -256,12 +316,10 @@ class keeping_torrents_seeding(QueueTestCase):
         self.assert_torrent_untouched()
 
     def test_removed_from_client_by_user(self):
-        self.grab()
-        self.wait_for(lambda: self.handler.queue[0].progress == 100.0)
-        self.client.torrents.clear()
-        self.wait_until_done()
-        self.assert_done()
-        self.assertEqual(listdir(self.storage), [ISSUE_FILE])
+        self.check_missing_torrent()
+
+    def test_temporarily_missing(self):
+        self.check_temporarily_missing()
 
     def test_missing_mapping_waits(self):
         self.client.path_when_added = '/remote/Example Pack'
@@ -398,6 +456,27 @@ class torrents_already_in_client(QueueTestCase):
         self.assert_torrent_untouched()
 
 
+    def test_added_by_user_right_after_check(self):
+        """Not there when we look for it, but there when we add it."""
+        self.settings.update({'keep_torrents_seeding': False})
+        torrents = dict(self.client.torrents)
+        torrents[self.infohash]['state'] = 'stoppedUP'
+        self.client.torrents.clear()
+        self.client.add_response = (200, {}, b'Fails.')
+        original = self.client.respond
+
+        def respond(method, path, body):
+            if path.endswith('torrents/add'):
+                self.client.torrents.update(torrents)
+            return original(method, path, body)
+
+        with patch.object(self.client, 'respond', respond):
+            self.grab()
+            self.wait_until_done()
+        self.assertEqual(len(self.client.add_requests), 1)
+        self.assert_done()
+        self.assert_imported()
+        self.assert_torrent_untouched()
 
 
 class not_keeping_torrents_seeding(QueueTestCase):
@@ -433,6 +512,36 @@ class not_keeping_torrents_seeding(QueueTestCase):
         self.grab()
         self.wait_for(lambda: self.handler.queue[0].progress == 100.0)
         self.assert_torrent_untouched()
+
+    def test_missing(self):
+        self.check_missing_torrent()
+
+    def test_temporarily_missing(self):
+        self.check_temporarily_missing()
+
+    def test_missing_after_import(self):
+        """User removed it before the seeding was done, which is no failure."""
+        self.client.state_when_added = 'uploading'
+        self.grab()
+        self.wait_for(lambda: self.rows()[0]['files_copied'])
+        self.client.torrents.clear()
+        with patch.object(BaseTorrentClient, 'MISSING_TIMEOUT', 0.1):
+            self.wait_until_done()
+        self.assert_done()
+        self.assertEqual(self.history(), [True])
+        self.assertEqual(self.client.deleted, [])
+        self.assertEqual(listdir(self.storage), [ISSUE_FILE])
+
+    def test_canceled_before_location_is_known(self):
+        """Something else in the download folder can have the same name."""
+        self.client.path_when_added = ''
+        download_id = self.grab()[0]['id']
+        self.wait_for(lambda: self.handler.queue[0].progress == 100.0)
+        thread = self.handler.queue[0].download_thread
+        self.handler.remove(download_id)
+        thread.join(10)
+        self.assert_done()
+        self.assertEqual(listdir(self.storage), [ISSUE_FILE])
 
     def test_client_down_while_downloading(self):
         self.grab()
@@ -496,8 +605,9 @@ class restarting(QueueTestCase):
         self.wait_for(lambda: self.handler.queue[0].progress == 100.0)
         self.handler.stop_handle()
         self.client.torrents.clear()
-        self.restart()
-        self.wait_until_done()
+        with patch.object(BaseTorrentClient, 'MISSING_TIMEOUT', 0.1):
+            self.restart()
+            self.wait_until_done()
         self.assert_done()
         self.assertEqual(self.client.add_requests, [])
 
@@ -515,18 +625,30 @@ class restarting(QueueTestCase):
         )
         commit()
         self.client.put(self.infohash, 'uploading', self.storage)
-        with patch.object(
-            TorrentDownload, '_fetch_torrent_name',
-            new=lambda _: 'Example Pack'
-        ), patch(
-            'backend.implementations.download_clients.Torrent.run',
-            side_effect=lambda x: x
-        ):
-            self.restart()
+        self.restart()
         self.wait_until_done()
         self.assert_done()
         self.assert_imported()
         self.assert_torrent_untouched()
+
+    def test_old_row_not_in_client(self):
+        """Not known whether the torrent is private."""
+        get_db().execute("""
+            INSERT INTO download_queue(
+                volume_id, client_type, external_client_id, download_link,
+                covered_issues, force_original_name, source_type, source_name
+            ) VALUES (
+                1, 'torrent', 1, ?, '1.0', 0, 'Torrent', 'Indexer'
+            );
+            """,
+            (f'magnet:?xt=urn:btih:{self.infohash}&dn=Example&tr=x',)
+        )
+        commit()
+        self.restart()
+        self.wait_until_done()
+        self.assert_done()
+        self.assertEqual(self.client.add_requests, [])
+        self.assertEqual(self.history(), [False])
 
 
 class adding_to_client(QueueTestCase):
@@ -555,7 +677,8 @@ class adding_to_client(QueueTestCase):
         self.client.add_response = (200, {}, b'Fails.')
         self.client.put(self.infohash, 'uploading', self.storage)
         self.assertEqual(
-            client.add_download('', '/', None, self.torrent), self.infohash
+            client.add_download('', '/', None, self.torrent),
+            (self.infohash, True)
         )
 
     def test_new_response_format(self):
@@ -567,7 +690,7 @@ class adding_to_client(QueueTestCase):
             ExternalClients.get_client(1).add_download(
                 '', '/', None, self.torrent
             ),
-            self.infohash
+            (self.infohash, False)
         )
 
     def test_not_listed_immediately(self):
@@ -575,9 +698,66 @@ class adding_to_client(QueueTestCase):
         self.client.add_response = (200, {}, b'')
         client.add_download('', '/', None, self.torrent)
         self.assertIsNotNone(client.get_download(self.infohash))
-        client.added_timestamps[self.infohash] = 0.0
-        client.last_update = 0.0
-        self.assertIsNone(client.get_download(self.infohash))
+
+    def test_missing_time(self):
+        client = ExternalClients.get_client(1)
+        now = 1000.0
+
+        def is_missing(seconds: float) -> bool:
+            nonlocal now
+            now += seconds
+            client.last_update = 0.0
+            try:
+                return client.get_download(self.infohash) is None
+            except ClientNotWorking:
+                return False
+
+        with patch(
+            'backend.implementations.external_client_manager.time',
+            lambda: now
+        ):
+            for _ in range(20):
+                self.assertFalse(is_missing(30.0))
+            # Time that the client isn't working doesn't count
+            with patch.object(
+                self.client, 'respond', return_value=(500, {}, b'')
+            ):
+                self.assertFalse(is_missing(5000.0))
+            self.assertFalse(is_missing(5000.0))
+            self.assertTrue(is_missing(30.0))
+
+            # Starts again after it was seen
+            self.client.put(self.infohash, 'downloading', self.storage)
+            self.assertFalse(is_missing(30.0))
+            self.client.torrents.clear()
+            self.assertFalse(is_missing(30.0))
+            self.assertFalse(is_missing(30.0))
+
+    def test_database_locked(self):
+        """The thread should survive it."""
+        import backend.features.download_queue as dq
+        real_get_db = dq.get_db
+        failures: List[int] = []
+
+        def get_db_or_fail(*args, **kwargs):
+            if (
+                current_thread().name.startswith('ExternalDownload')
+                and len(failures) < 4
+            ):
+                failures.append(1)
+                raise OperationalError('database is locked')
+            return real_get_db(*args, **kwargs)
+
+        self.client.state_when_added = 'uploading'
+        with patch.object(dq, 'get_db', get_db_or_fail):
+            self.grab()
+            self.wait_until_done()
+        self.assertEqual(len(failures), 4)
+        self.assert_done()
+        self.assert_imported()
+        self.assertEqual(self.history(), [True])
+        self.assertEqual(len(self.client.add_requests), 1)
+        self.assert_torrent_untouched()
 
     def test_same_release_twice(self):
         self.assertEqual(len(self.grab()), 1)
@@ -587,17 +767,54 @@ class adding_to_client(QueueTestCase):
 class emptying_download_folder(QueueTestCase):
     def setUp(self) -> None:
         super().setUp()
-        with open(join(self.download_folder, 'ghost.cbz'), 'wb'):
+        with open(join(self.download_folder, 'other.cbz'), 'wb'):
+            pass
+        self.ghost = '.inkwell-download-' + 'a' * 32
+        makedirs(join(self.download_folder, self.ghost))
+        with open(join(self.download_folder, self.ghost, 'x.cbz'), 'wb'):
             pass
         return
 
+    def assert_only_ghost_deleted(self) -> None:
+        self.assertEqual(
+            sorted(self.handler.empty_download_folder()),
+            ['Example Pack', 'other.cbz']
+        )
+        self.assertEqual(
+            sorted(listdir(self.download_folder)), ['Example Pack', 'other.cbz']
+        )
+        self.assertEqual(listdir(self.storage), [ISSUE_FILE])
+        self.assertEqual(self.client.deleted, [])
+        return
+
     def test_torrents_are_kept(self):
-        for keep in (True, False):
-            self.settings.update({'keep_torrents_seeding': keep})
-            self.client.put(self.infohash, 'uploading', '/remote/Example Pack')
+        self.client.put(self.infohash, 'uploading', '/remote/Example Pack')
+        self.assert_only_ghost_deleted()
+
+    def test_torrent_of_unknown_client(self):
+        self.assert_only_ghost_deleted()
+
+    def test_no_client(self):
+        """The client could be deleted from Inkwell, but still be seeding."""
+        ExternalClients.delete_client(1)
+        commit()
+        self.assert_only_ghost_deleted()
+
+    def test_links_are_kept(self):
+        name = '.inkwell-download-' + 'b' * 32
+        symlink(self.storage, join(self.download_folder, name))
+        self.assertIn(name, self.handler.empty_download_folder())
+        self.assertEqual(listdir(self.storage), [ISSUE_FILE])
+
+    def test_running_import(self):
+        from backend.features.post_processing import running_imports
+
+        folder = mkdtemp(prefix='.inkwell-', dir=self.download_folder)
+        with running_imports:
             self.handler.empty_download_folder()
-            self.assertEqual(listdir(self.download_folder), ['Example Pack'])
-            self.assert_torrent_untouched()
+            self.assertTrue(exists(folder))
+        self.handler.empty_download_folder()
+        self.assertFalse(exists(folder))
 
     def test_nothing_deleted_when_uncertain(self):
         with patch.object(
@@ -606,7 +823,228 @@ class emptying_download_folder(QueueTestCase):
             self.assertRaises(
                 ClientNotWorking, self.handler.empty_download_folder
             )
-        self.assertEqual(len(listdir(self.download_folder)), 2)
+        self.assertEqual(len(listdir(self.download_folder)), 3)
+
+
+class direct_downloads(QueueTestCase):
+    "They're in the same folder as the torrents and can have the same names"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.release = Event()
+        self.started = Event()
+        self.content = b'direct'
+        self.web = FakeServer(self.serve)
+        self.addCleanup(self.web.close)
+        self.addCleanup(self.release.set)
+        self.is_blocking = False
+        # The file of a torrent
+        self.torrent_file = join(self.download_folder, ISSUE_FILE)
+        return
+
+    def serve(self, *_) -> Reply:
+        if self.is_blocking:
+            self.started.set()
+            self.release.wait(10)
+        return 200, {
+            'Content-Disposition': f'attachment; filename="{ISSUE_FILE}"'
+        }, self.content
+
+    def make_download(self) -> BaseDirectDownload:
+        download = DDLDownload(
+            self.web.url + '/file', 1, 1.0, DownloadService.GETCOMICS,
+            'GetComics', None, None, None
+        )
+        # After the name was chosen, the torrent client makes its file
+        with open(self.torrent_file, 'wb') as f:
+            f.write(b'0123456789')
+        self.inode = stat(self.torrent_file).st_ino
+        return download
+
+    def queue(self, download: BaseDirectDownload) -> None:
+        self.handler._DownloadHandler__prepare_downloads_for_queue( # type: ignore
+            [download], False
+        )
+        return
+
+    def assert_torrent_file_untouched(self) -> None:
+        with open(self.torrent_file, 'rb') as f:
+            self.assertEqual(f.read(), b'0123456789')
+        self.assertEqual(stat(self.torrent_file).st_ino, self.inode)
+        # Nothing of us is left behind
+        self.assertEqual(
+            sorted(listdir(self.download_folder)), [ISSUE_FILE, 'Example Pack']
+        )
+        return
+
+    def test_import(self):
+        self.content = comic(30)
+        self.queue(self.make_download())
+        self.handler._process_queue()
+        self.wait_until_done()
+        self.assert_done()
+        self.assertEqual(self.history(), [True])
+        with open(join(self.volume_folder, ISSUE_FILE), 'rb') as f:
+            self.assertEqual(f.read(), self.content)
+        self.assert_torrent_file_untouched()
+
+    def test_failed(self):
+        download = self.make_download()
+        self.queue(download)
+        download._size = 1000
+        self.handler._process_queue()
+        self.wait_until_done()
+        self.assert_done()
+        self.assertEqual(self.history(), [False])
+        self.assert_torrent_file_untouched()
+
+    def test_canceled_while_queued(self):
+        download = self.make_download()
+        self.queue(download)
+        self.handler.remove(download.id)
+        self.assert_done()
+        self.assert_torrent_file_untouched()
+
+    def test_canceled_while_downloading(self):
+        download = self.make_download()
+        self.is_blocking = True
+        self.queue(download)
+        self.handler._process_queue()
+        self.assertTrue(self.started.wait(10))
+        # Not seen as a ghost file while it's downloading
+        self.handler.empty_download_folder()
+        self.assertTrue(exists(dirname(download.files[0])))
+
+        download.state = DownloadState.CANCELED_STATE
+        self.release.set()
+        self.wait_until_done()
+        self.assert_done()
+        self.assert_torrent_file_untouched()
+
+    def test_restart(self):
+        download = self.make_download()
+        self.is_blocking = True
+        self.queue(download)
+        self.handler._process_queue()
+        self.assertTrue(self.started.wait(10))
+        download.state = DownloadState.SHUTDOWN_STATE
+        self.release.set()
+        download.download_thread.join(10)
+        self.assertEqual(len(self.rows()), 1)
+        self.assert_torrent_file_untouched()
+
+        self.is_blocking = False
+        self.content = comic(30)
+        self.handler.queue.clear()
+        self.handler.load_downloads().join(10)
+        self.wait_until_done()
+        self.assert_done()
+        self.assert_imported()
+        self.assert_torrent_file_untouched()
+
+
+class magnet_links(QueueTestCase):
+    "Any use of `Magnet2Torrent` fails these tests, except when it's patched"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.magnet = f'magnet:?tr=http://t.example/a&xt=urn:btih:{"a" * 40}'
+        return
+
+    def grab_link(self, link: str) -> List[Dict[str, Any]]:
+        return self.handler.add(
+            link, 10, 'Example Comics #1 (1939)', 1, None, None
+        )
+
+    def assert_refused(self, link: str) -> None:
+        for _ in range(2):
+            with self.assertRaises(EnqueuingDownloadFailure) as cm:
+                self.grab_link(link)
+            self.assertEqual(cm.exception.reason, EDFR.MAGNET_NOT_PUBLIC)
+        self.assertEqual(self.handler.queue, [])
+        self.assertEqual(self.client.requests, [])
+        return
+
+    def test_privacy_not_known(self):
+        self.assert_refused(self.magnet)
+        self.assert_refused('magnet:?xt=urn:btih:' + 'a' * 40)
+
+    def test_redirect_to_magnet(self):
+        self.torrent_reply = (302, {'Location': self.magnet}, b'')
+        link = self.indexer.url + '/dl?apikey=example'
+        self.assert_refused(link)
+        self.assertEqual(len(self.indexer.requests), 1)
+
+        # Known after searching (again)
+        public_links.add(10, link)
+        with patch.object(
+            DownloadHandler, '_DownloadHandler__run_external_download'
+        ), patch.object(
+            TorrentDownload, '_fetch_torrent_name', new=self.get_name
+        ):
+            self.assertEqual(len(self.grab_link(link)), 1)
+
+    @staticmethod
+    async def get_name(_) -> str:
+        return 'Example Pack'
+
+    def test_public_only_uses_own_trackers(self):
+        used: List[Dict[str, Any]] = []
+        private = 0
+
+        class FakeMagnet2Torrent:
+            def __init__(self, link: str, **kwargs) -> None:
+                used.append({'link': link, **kwargs})
+
+            async def retrieve_torrent(self) -> tuple:
+                return '', build_torrent('Example Pack', None, bool(private))
+
+        public_links.add(10, self.magnet)
+        with patch(
+            'backend.implementations.download_clients.Torrent.Magnet2Torrent',
+            FakeMagnet2Torrent
+        ), patch.object(
+            DownloadHandler, '_DownloadHandler__run_external_download'
+        ):
+            private = 1
+            with self.assertRaises(EnqueuingDownloadFailure):
+                self.grab_link(self.magnet)
+            private = 0
+            self.assertEqual(len(self.grab_link(self.magnet)), 1)
+
+        self.assertEqual(used, [{
+            'link': self.magnet, 'use_additional_trackers': False
+        }] * 2)
+
+    def test_no_trackers(self):
+        magnet = f'magnet:?xt=urn:btih:{"a" * 40}&dn=Some+Name'
+        public_links.add(10, magnet)
+        with patch.object(
+            DownloadHandler, '_DownloadHandler__run_external_download'
+        ):
+            self.grab_link(magnet)
+        download = self.handler.queue[0]
+        assert isinstance(download, TorrentDownload)
+        self.assertEqual(download.torrent_name, 'Some Name')
+
+    def test_getcomics(self):
+        def make(service: DownloadService) -> TorrentDownload:
+            download = TorrentDownload(
+                f'magnet:?xt=urn:btih:{"a" * 40}', 1, 1.0, service,
+                'Source', None, None, None
+            )
+            return download
+
+        with patch.object(
+            ExternalClients.get_client(1), 'add_download',
+            return_value=('a' * 40, False)
+        ) as add_download:
+            self.assertRaises(
+                ClientNotWorking, make(DownloadService.TORRENT).run
+            )
+            add_download.assert_not_called()
+            make(DownloadService.GETCOMICS_TORRENT).run()
+            add_download.assert_called_once()
 
 
 class grabbing(QueueTestCase):

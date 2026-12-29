@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from threading import Lock
 from time import time
 from typing import TYPE_CHECKING, Set, Union
 
@@ -26,6 +27,31 @@ from backend.internals.status import StatusHandlers
 
 if TYPE_CHECKING:
     from backend.base.definitions import Download
+
+
+class _RunningImports:
+    "Keeps count of the imports that are using files in the download folder"
+
+    def __init__(self) -> None:
+        self.__lock = Lock()
+        self.__count = 0
+        return
+
+    def __enter__(self) -> None:
+        with self.__lock:
+            self.__count += 1
+        return
+
+    def __exit__(self, *_) -> None:
+        with self.__lock:
+            self.__count -= 1
+        return
+
+    def __bool__(self) -> bool:
+        return self.__count > 0
+
+
+running_imports = _RunningImports()
 
 
 class PostProcessingContext:
@@ -193,26 +219,27 @@ class PostProcessingContext:
         LOGGER.debug(f'Importing download {self.download} from {source}')
 
         try:
-            files = import_files(
-                source,
-                volume_id,
-                self._get_explicit_issues(),
-                default_name=self.download.filename_body,
-                protect_source=keep_source
-            )
+            with running_imports:
+                files = import_files(
+                    source,
+                    volume_id,
+                    self._get_explicit_issues(),
+                    default_name=self.download.filename_body,
+                    protect_source=keep_source
+                )
 
         except Exception as e:
             if isinstance(e, ImportFailure):
                 reason = str(e)
                 LOGGER.warning(
-                    'Import of download %s failed, keeping the files: %s',
-                    self.download.title, reason
+                    'Import of download %s failed, keeping the files in %s: %s',
+                    self.download.title, source, reason
                 )
             else:
                 reason = 'Unexpected error, see the logs'
                 LOGGER.exception(
-                    'Import of download %s failed, keeping the files: ',
-                    self.download.title
+                    'Import of download %s failed, keeping the files in %s: ',
+                    self.download.title, source
                 )
 
             StatusHandlers().report(
@@ -235,6 +262,17 @@ class PostProcessingContext:
         """
         if self.keep_source:
             LOGGER.debug('Keeping files of torrent: %s', source)
+            return
+
+        private_folder = getattr(self.download, 'private_folder', None)
+        if private_folder is not None:
+            # Everything in there, and nothing outside of it, is ours
+            delete_file_folder(private_folder)
+            return
+
+        if not getattr(self.download, 'is_storage_known', True):
+            # Only a guess, so it could be something else with the same name
+            LOGGER.debug('Client did not report files, so not deleting any')
             return
 
         if not is_safe_to_delete(

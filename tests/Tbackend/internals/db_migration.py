@@ -2,6 +2,7 @@
 
 import unittest
 
+from backend.implementations.blocklist import blocklist_contains
 from backend.internals.db import get_db
 from backend.internals.db_migration import DatabaseMigrationHandler
 from tests.Tbackend.environment import EnvironmentTestCase
@@ -23,7 +24,7 @@ class adding_torrent_file_support(EnvironmentTestCase):
         ]
 
     def test_migration(self):
-        self.assertEqual(DatabaseMigrationHandler.latest_db_version(), 55)
+        self.assertEqual(DatabaseMigrationHandler.latest_db_version(), 56)
         self.add_indexer('http://indexer.example')
         new = {t: self.get_columns(t) for t in NEW_COLUMNS}
         for table, columns in NEW_COLUMNS.items():
@@ -51,6 +52,55 @@ class adding_torrent_file_support(EnvironmentTestCase):
         ).fetchone()
         self.assertIs(row['skip_vip'], False)
         self.assertEqual(row['min_search_interval'], 0)
+
+    def test_removing_api_keys(self):
+        secret = 'http://indexer.example/dl?apikey=secret&id='
+        cursor = get_db()
+        cursor.executemany("""
+            INSERT INTO download_queue(
+                volume_id, client_type, download_link, torrent_file,
+                source_type, source_name
+            ) VALUES (1, ?, ?, ?, 'x', 'x');
+            """,
+            (
+                ('torrent', secret + '1', b'x'),
+                ('torrent', 'magnet:?xt=x', None),
+                # Still has to be downloaded
+                ('usenet', secret + '2', None)
+            )
+        )
+        cursor.executemany("""
+            INSERT INTO blocklist(
+                web_link, download_link, download_service, reason, added_at
+            ) VALUES (?, ?, ?, 1, 1);
+            """,
+            (
+                ('http://a.example', secret + '1', 'Torrent'),
+                (secret + '3', None, None),
+                (secret + '3', None, None),
+                ('http://b.example', 'http://c.example/x?a=b', 'GetComics'),
+                ('http://d.example', None, None)
+            )
+        )
+
+        for _ in range(2):
+            DatabaseMigrationHandler.handlers[55]()
+
+        links = [row[0] for row in cursor.execute(
+            "SELECT download_link FROM download_queue ORDER BY id;"
+        ).fetchall()]
+        self.assertNotIn('secret', links[0])
+        self.assertEqual(links[1:], ['magnet:?xt=x', secret + '2'])
+
+        blocklist = cursor.execute("SELECT * FROM blocklist;").fetchalldict()
+        self.assertEqual(len(blocklist), 4)
+        self.assertNotIn('secret', str(blocklist))
+        for link in (
+            secret + '1', secret + '3', 'http://c.example/x?a=b',
+            'http://d.example'
+        ):
+            self.assertTrue(blocklist_contains(link), link)
+        self.assertFalse(blocklist_contains(secret + '2'))
 
 
 if __name__ == '__main__':

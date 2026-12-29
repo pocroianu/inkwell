@@ -1,15 +1,22 @@
 # -*- coding: utf-8 -*-
 
+import tracemalloc
 import unittest
 from hashlib import sha1
 from typing import List, Tuple
 from unittest.mock import patch
 
+from requests import ConnectionError
+from requests.adapters import HTTPAdapter
+from urllib3.util.connection import create_connection
+
 from backend.base.definitions import EnqueuingDownloadFailureReason as EDFR
-from backend.base.helpers import redact_url
+from backend.base.helpers import get_link_identity, redact_url
 from backend.implementations.torrent_file import (InvalidTorrent,
                                                   TorrentFetchFailure,
-                                                  TorrentFile, fetch_torrent,
+                                                  TorrentFile,
+                                                  _is_public_address,
+                                                  fetch_torrent,
                                                   get_magnet_infohash,
                                                   parse_retry_after,
                                                   parse_torrent)
@@ -77,6 +84,27 @@ class parsing_torrents(unittest.TestCase):
                 self.assertNotIn('\\', result.name)
 
 
+    def test_too_many_values(self):
+        """Small values take a lot more memory than they do in the file."""
+        for value in (b'le', b'de', b'i1e', b'0:'):
+            data = b'd1:al' + value * 1_000_000 + b'ee'
+            with self.subTest(value=value):
+                tracemalloc.start()
+                try:
+                    with self.assertRaisesRegex(InvalidTorrent, 'Too many'):
+                        parse_torrent(data)
+                    peak = tracemalloc.get_traced_memory()[1]
+                finally:
+                    tracemalloc.stop()
+                self.assertLess(peak, 40 * 1024 * 1024)
+
+    def test_large_pack(self):
+        files = [f'Folder/{n}.cbz' for n in range(20_000)]
+        self.assertEqual(
+            len(parse_torrent(build_torrent('Pack', files)).files), 20_000
+        )
+
+
 class fetching_torrents(unittest.TestCase):
     def serve(self, *replies: Reply) -> FakeServer:
         remaining: List[Reply] = list(replies)
@@ -116,6 +144,114 @@ class fetching_torrents(unittest.TestCase):
             self.serve((302, {'Location': 'file:///etc/passwd'}, b'')),
             EDFR.LINK_BROKEN
         )
+
+    def test_redirect_to_internal_host(self):
+        real_send = HTTPAdapter.send
+        inner = self.serve((200, {}, build_torrent()))
+        port = inner.server.server_port
+        for location in (
+            f'http://localhost:{port}/', f'http://127.0.0.2:{port}/',
+            f'http://2130706433:{port}/', f'http://[::1]:{port}/',
+            f'http://[::ffff:127.0.0.1]:{port}/', f'http://0.0.0.0:{port}/',
+            f'http://user@localhost:{port}/',
+            'http://192.168.1.1/', 'http://169.254.169.254/', 'http://[fe80::1]/'
+        ):
+            with self.subTest(location=location):
+                server = self.serve((302, {'Location': location}, b''))
+                urls: List[str] = []
+
+                def send(adapter, request, **kwargs):
+                    urls.append(request.url)
+                    if len(urls) > 1:
+                        raise ConnectionError
+                    return real_send(adapter, request, **kwargs)
+
+                with patch.object(HTTPAdapter, 'send', send):
+                    self.assert_fails(server, EDFR.LINK_BROKEN)
+                self.assertEqual(len(urls), 1, urls)
+        self.assertEqual(inner.requests, [])
+
+    def test_redirect_to_indexer(self):
+        """The link can be for another name of the indexer."""
+        content = build_torrent()
+        inner = self.serve((200, {}, content))
+        for host in ('127.0.0.1', 'localhost'):
+            server = self.serve((302, {
+                'Location': f'http://{host}:{inner.server.server_port}/a'
+            }, b''))
+            result = fetch_torrent(server.url, 'LOCALHOST')
+            assert isinstance(result, TorrentFile)
+            self.assertEqual(result.content, content)
+
+    def test_redirect_to_public_host(self):
+        """Host is resolved once, and that is where we connect to."""
+        content = build_torrent()
+        public = self.serve((200, {}, content))
+        port = public.server.server_port
+        server = self.serve((302, {
+            'Location': f'http://files.example:{port}/a?b=c'
+        }, b''))
+        real_connect = create_connection
+        connected: List[str] = []
+
+        def connect(address, *args, **kwargs):
+            connected.append(address[0])
+            return real_connect(('127.0.0.1', address[1]), *args, **kwargs)
+
+        with patch(
+            'backend.implementations.torrent_file.getaddrinfo',
+            side_effect=[[(0, 0, 0, '', ('8.8.8.8', port))]]
+        ) as resolve, patch(
+            'urllib3.util.connection.create_connection', connect
+        ):
+            result = fetch_torrent(server.url)
+        assert isinstance(result, TorrentFile)
+        self.assertEqual(result.content, content)
+        self.assertEqual(connected, ['127.0.0.1', '8.8.8.8'])
+        resolve.assert_called_once()
+        self.assertEqual(public.requests[0][1], '/a?b=c')
+
+    def test_certificate_of_public_host(self):
+        """It's checked for the name, not for the address."""
+        server = self.serve((302, {
+            'Location': 'https://files.example/a'
+        }, b''))
+        options: List[dict] = []
+
+        def connect(connection) -> None:
+            options.append({
+                'host': connection.host,
+                'server_hostname': connection.server_hostname,
+                'assert_hostname': connection.assert_hostname,
+                'cert_reqs': connection.cert_reqs
+            })
+            raise OSError
+
+        with patch(
+            'backend.implementations.torrent_file.getaddrinfo',
+            return_value=[(0, 0, 0, '', ('8.8.8.8', 443))]
+        ), patch('urllib3.connection.HTTPSConnection.connect', connect):
+            self.assert_fails(server, EDFR.LINK_BROKEN)
+        self.assertEqual(options, [{
+            'host': '8.8.8.8', 'server_hostname': 'files.example',
+            'assert_hostname': 'files.example', 'cert_reqs': 'CERT_REQUIRED'
+        }])
+
+    def test_host_with_some_internal_addresses(self):
+        server = self.serve((302, {'Location': 'http://files.example/'}, b''))
+        for address in (
+            '10.0.0.1', '::1', 'fd00::1', 'fe80::1%eth0', '::ffff:10.0.0.1',
+            '64:ff9b::7f00:1', '2002:7f00:1::', '100.64.0.1', '224.0.0.1'
+        ):
+            with self.subTest(address=address), patch(
+                'backend.implementations.torrent_file.getaddrinfo',
+                return_value=[
+                    (0, 0, 0, '', ('8.8.8.8', 80)), (0, 0, 0, '', (address, 80))
+                ]
+            ):
+                self.assert_fails(server, EDFR.LINK_BROKEN)
+        for address in ('8.8.8.8', '2606:4700::1111', '64:ff9b::808:808'):
+            self.assertTrue(_is_public_address(address))
 
     def test_not_a_torrent(self):
         self.assert_fails(
@@ -173,6 +309,13 @@ class small_helpers(unittest.TestCase):
         )
         for link, result in cases:
             self.assertEqual(get_magnet_infohash(link), result)
+
+    def test_link_identity(self):
+        link = 'http://example.com/dl?apikey=secret&link=1'
+        identity = get_link_identity(link)
+        self.assertNotIn('secret', identity)
+        self.assertEqual(get_link_identity(identity), identity)
+        self.assertNotEqual(get_link_identity(link + '2'), identity)
 
     def test_redact_url(self):
         for url in (

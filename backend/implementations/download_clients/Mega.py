@@ -1246,6 +1246,7 @@ class MegaDownload(BaseDirectDownload):
         self._state = DownloadState.DOWNLOADING_STATE
         ws = WebSocket()
         status_event = QueueStatusEvent(self)
+        self._create_private_folder()
         try:
             self._mega.download(
                 self.files[0],
