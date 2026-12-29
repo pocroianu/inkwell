@@ -285,6 +285,8 @@ class StatusType(BaseEnum):
 
     CF_CHALLENGE_WITH_NO_FS = "cf_challenge_with_no_fs"
 
+    IMPORT_FAILED = "import_failed"
+
 
 class StartType(BaseEnum):
     "The reason for or cause of starting up"
@@ -323,6 +325,14 @@ class ProxyType(BaseEnum):
     HTTPS = "https"
     SOCKS5 = "socks5"
     SOCKS5H = "socks5h"
+
+
+class ReaderLinkMode(BaseEnum):
+    "How files end up in the reader folder"
+
+    COPY = "copy"
+    HARDLINK = "hardlink"
+    "Falls back to copying if hardlinking isn't possible"
 
 
 class FileDate(BaseEnum):
@@ -814,6 +824,8 @@ class ExtendedIssueFileMetadata(TypedDict):
     teams: Union[List[str], None]
     locations: Union[List[str], None]
     storyarc: Union[List[str], None]
+    store_date: Union[str, None]
+    cover_date: Union[str, None]
 
 
 class IssueFileMetadata(ExtendedIssueFileMetadata):

@@ -2,9 +2,10 @@
 
 from datetime import datetime
 from json import JSONDecodeError, dumps, load
+from math import isfinite
 from os import replace, stat
 from os.path import basename, dirname, isdir, isfile, join, splitext
-from re import sub
+from re import match, sub
 from shutil import chown, copystat
 from tempfile import TemporaryDirectory
 from typing import Dict, List, Union, cast
@@ -318,6 +319,97 @@ def _build_comicinfo(
         encoding='utf-8',
         xml_declaration=True
     ).decode("utf-8")
+
+
+def get_sidecar_issue_number(issue_data: IssueData) -> Union[int, float, None]:
+    """Get the issue number as an actual number.
+
+    Args:
+        issue_data (IssueData): The data of the issue.
+
+    Returns:
+        Union[int, float, None]: The number, or `None` if the issue isn't
+            numbered with a number (e.g. 'Annual 1').
+    """
+    raw_number = issue_data.issue_number.strip()
+    if raw_number in ('1/2', '1-2'):
+        # '1/2' is stored as '1-2'
+        number = 0.5
+    else:
+        try:
+            number = float(raw_number)
+        except ValueError:
+            if not match(r'-?[\d½¼]', raw_number):
+                return None
+            number = issue_data.calculated_issue_number
+
+    if not isfinite(number):
+        return None
+    return int(number) if number == int(number) else number
+
+
+def build_reader_sidecar(
+    volume_data: VolumeData,
+    issue_datas: List[IssueData],
+    title: str,
+    series_name: str,
+    series_total: int,
+    writers: List[str],
+    published_date: Union[str, None]
+) -> str:
+    """Build the contents of the JSON metadata file that Grimmory reads when it
+    is next to a comic file.
+
+    Args:
+        volume_data (VolumeData): The data of the volume that the file is for.
+        issue_datas (List[IssueData]): The data of the issues that the file
+            covers.
+        title (str): The title of the file.
+        series_name (str): The name of the series, which should be unique.
+        series_total (int): The amount of issues in the series.
+        writers (List[str]): The writers of the issues.
+        published_date (Union[str, None]): The date, in `YYYY-MM-DD` format.
+
+    Returns:
+        str: The resulting JSON.
+    """
+    if not match(r'\d{4}-\d{2}-\d{2}$', published_date or ''):
+        published_date = None
+
+    # Key is left out if there is no value for it
+    metadata = {
+        "title": title,
+        "subtitle": "; ".join(i.title for i in issue_datas if i.title),
+        "authors": writers,
+        "publisher": volume_data.publisher,
+        "publishedDate": published_date,
+        "description": "\n\n".join(
+            _clean_summary(i.description)
+            for i in issue_datas
+            if i.description
+        ),
+        "series": {
+            k: v
+            for k, v in {
+                "name": series_name,
+                "number": get_sidecar_issue_number(issue_datas[0]),
+                "total": series_total or None
+            }.items()
+            if v is not None
+        },
+        "identifiers": {
+            "comicvineId": f"4000-{issue_datas[0].comicvine_id}"
+        }
+    }
+
+    return dumps(
+        {
+            "version": "1.0",
+            "metadata": {k: v for k, v in metadata.items() if v}
+        },
+        indent=2,
+        ensure_ascii=False
+    )
 
 
 # region Export Content

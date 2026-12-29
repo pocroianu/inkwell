@@ -11,10 +11,11 @@ except ImportError:
     getgrnam = None
 
 from logging import INFO
-from os import urandom
-from os.path import abspath, isdir, join, sep
+from os import W_OK, access, urandom
+from os.path import abspath, isdir, join, realpath, sep
 from secrets import token_bytes
 from typing import Any, Dict, Mapping
+from urllib.parse import urlsplit
 
 from backend.base.custom_exceptions import (ClientNotWorking,
                                             CredentialInvalid,
@@ -23,8 +24,10 @@ from backend.base.custom_exceptions import (ClientNotWorking,
                                             KeyNotFound)
 from backend.base.definitions import (BaseEnum, Constants, DateType,
                                       FileDate, OSType, ProxyType,
-                                      SeedingHandling, StatusType)
-from backend.base.files import (are_folders_colliding, folder_path,
+                                      ReaderLinkMode, SeedingHandling,
+                                      StatusType)
+from backend.base.files import (are_folders_colliding,
+                                folder_is_inside_folder, folder_path,
                                 uppercase_drive_letter)
 from backend.base.helpers import (CommaList, Singleton, build_proxy_url,
                                   can_run_64bit_executable, force_suffix,
@@ -131,6 +134,14 @@ class PublicSettingsValues:
     export_volume_cover: bool = False
     export_extended_metadata: bool = False
 
+    import_only_monitored: bool = True
+
+    reader_folder: str = ''
+    reader_link_mode: ReaderLinkMode = ReaderLinkMode.COPY
+    export_reader_sidecar: bool = True
+    reader_webhook_url: str = ''
+    reader_webhook_token: str = ''
+
     def todict(self, to_public: bool = True) -> Dict[str, Any]:
         """Convert the dataclass to a dictionary.
 
@@ -148,7 +159,10 @@ class PublicSettingsValues:
             return result
 
         for k, v in result.items():
-            if k in ("auth_username", "auth_password", "proxy_password") and v:
+            if k in (
+                "auth_username", "auth_password", "proxy_password",
+                "reader_webhook_token"
+            ) and v:
                 result[k] = Constants.CREDENTIAL_REPLACEMENT
 
             if isinstance(v, BaseEnum):
@@ -304,7 +318,14 @@ class Settings(metaclass=Singleton):
 
         self.clear_cache()
 
-        LOGGER.info(f'Settings changed: {formatted_data}')
+        LOGGER.info('Settings changed: %s', {
+            k: (
+                Constants.CREDENTIAL_REPLACEMENT
+                if v and k in ('proxy_password', 'reader_webhook_token') else
+                v
+            )
+            for k, v in formatted_data.items()
+        })
 
         return
 
@@ -494,6 +515,49 @@ class Settings(metaclass=Singleton):
             ):
                 raise InvalidKeyValue(key, value)
 
+        elif key == 'reader_folder':
+            converted_value = value.strip()
+            # Keeping the current value is always allowed, so that other settings
+            # can still be changed while the folder is unavailable
+            if converted_value and converted_value != self.sv.reader_folder:
+                if not isdir(converted_value):
+                    raise FolderNotFound(value)
+
+                converted_value = uppercase_drive_letter(
+                    force_suffix(abspath(converted_value))
+                )
+                if not access(converted_value, W_OK):
+                    raise InvalidKeyValue(key, value)
+
+        elif key == 'reader_webhook_url':
+            converted_value = value.strip()
+            if converted_value:
+                try:
+                    url = urlsplit(converted_value)
+                    # Raises ValueError if port is invalid
+                    url.port
+                except ValueError:
+                    raise InvalidKeyValue(key, value)
+
+                if (
+                    url.scheme not in ('http', 'https')
+                    or not url.hostname
+                    or any(c.isspace() for c in converted_value)
+                ):
+                    raise InvalidKeyValue(key, value)
+
+        elif key == 'reader_webhook_token':
+            if value == Constants.CREDENTIAL_REPLACEMENT:
+                converted_value = self.sv.reader_webhook_token
+
+            else:
+                converted_value = value.strip()
+                if not (
+                    converted_value.isascii()
+                    and converted_value.isprintable()
+                ):
+                    raise InvalidKeyValue(key, '')
+
         elif key == 'concurrent_direct_downloads' and value <= 0:
             raise InvalidKeyValue(key, value)
 
@@ -605,6 +669,20 @@ class Settings(metaclass=Singleton):
             **formatted_data
         })
 
+        if settings_after_update.reader_folder and (
+            'reader_folder' in formatted_data
+            or 'download_folder' in formatted_data
+        ):
+            self.__validate_reader_folder(
+                settings_after_update.reader_folder,
+                settings_after_update.download_folder,
+                (
+                    'reader_folder'
+                    if 'reader_folder' in formatted_data else
+                    'download_folder'
+                )
+            )
+
         if settings_after_update.proxy_type != ProxyType.NONE:
             if not settings_after_update.proxy_host:
                 raise InvalidKeyValue(
@@ -635,5 +713,51 @@ class Settings(metaclass=Singleton):
                     raise InvalidKeyValue(
                         'proxy_username', settings_after_update.proxy_username
                     )
+
+        return
+
+    def __validate_reader_folder(
+        self,
+        reader_folder: str,
+        download_folder: str,
+        changed_key: str
+    ) -> None:
+        """Check that the reader folder doesn't overlap with folders that have
+        a different purpose. It's allowed to be inside a root folder, as long as
+        it's separate from all volume folders.
+
+        Args:
+            reader_folder (str): The reader folder.
+            download_folder (str): The download folder.
+            changed_key (str): The setting to give as the cause.
+
+        Raises:
+            InvalidKeyValue: The folder is not allowed.
+        """
+        from backend.implementations.reader_export import \
+            reader_folder_collides_with_volume
+        from backend.implementations.root_folders import RootFolders
+
+        value = (
+            reader_folder
+            if changed_key == 'reader_folder' else
+            download_folder
+        )
+
+        if (
+            are_folders_colliding(reader_folder, (download_folder,))
+            or are_folders_colliding(
+                realpath(reader_folder), (realpath(download_folder),)
+            )
+            or any(
+                folder_is_inside_folder(reader_folder, root_folder)
+                or folder_is_inside_folder(
+                    realpath(reader_folder), realpath(root_folder)
+                )
+                for root_folder in RootFolders().get_folder_list()
+            )
+            or reader_folder_collides_with_volume(reader_folder)
+        ):
+            raise InvalidKeyValue(changed_key, value)
 
         return

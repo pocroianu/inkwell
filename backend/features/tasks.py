@@ -19,6 +19,7 @@ from backend.implementations.conversion import mass_convert
 from backend.implementations.metadata_export import (export_issues_metadata,
                                                      export_volume_metadata)
 from backend.implementations.naming import mass_rename
+from backend.implementations.reader_export import export_volumes
 from backend.implementations.volumes import Volume, refresh_and_scan
 from backend.internals.db import get_db
 from backend.internals.db_backup_import import backup_database
@@ -844,7 +845,68 @@ class MassExportMetadataVolume(Task):
         return
 
 
+@TaskHandler.register_task('export_reader')
+class ExportReaderVolume(Task):
+    "Bring the reader folder up to date for a volume"
+
+    stop = False
+    message = ''
+    display_title = 'Export To Reader'
+
+    @property
+    def volume_id(self) -> int:
+        return self._volume_id
+
+    @property
+    def issue_id(self) -> None:
+        return None
+
+    def __init__(self, volume_id: int) -> None:
+        """Create the task.
+
+        Args:
+            volume_id (int): The ID of the volume for which to perform the task.
+        """
+        self._volume_id = volume_id
+        return
+
+    def run(self) -> None:
+        volume_title = Volume(self._volume_id).vd.title
+        self.message = f'Exporting {volume_title} to reader'
+        WebSocket().emit(TaskStatusEvent(self.message))
+
+        export_volumes((self._volume_id,), reconcile=True)
+        return
+
+
 # region Library tasks
+@TaskHandler.register_task('export_reader_all')
+class ExportReaderAll(LibraryTask):
+    "Bring the reader folder up to date for each volume in the library"
+
+    stop = False
+    message = ''
+    display_title = 'Export All To Reader'
+
+    @property
+    def volume_id(self) -> None:
+        return None
+
+    @property
+    def issue_id(self) -> None:
+        return None
+
+    def __init__(self) -> None:
+        return
+
+    def run(self) -> None:
+        self.message = 'Exporting all volumes to reader'
+        WebSocket().emit(TaskStatusEvent(self.message))
+
+        export_volumes(reconcile=True)
+        return
+
+
 @TaskHandler.register_task('update_all')
 class UpdateAll(LibraryTask):
     "Trigger a refresh and scan for each volume in the library"

@@ -11,6 +11,7 @@ from backend.base.custom_exceptions import (FolderNotFound, RootFolderInUse,
                                             RootFolderNotFound)
 from backend.base.definitions import RootFolder, SizeData, StatusType
 from backend.base.files import (are_folders_colliding, create_folder,
+                                folder_is_inside_folder,
                                 uppercase_drive_letter)
 from backend.base.helpers import Singleton, first_of_subarrays, force_suffix
 from backend.base.logging import LOGGER
@@ -181,6 +182,11 @@ class RootFolders(metaclass=Singleton):
             (Settings().sv.download_folder, *self.get_folder_list()),
             _folder_to_skip_check
         ):
+            raise RootFolderInvalid(folder)
+
+        # Reader folder can be inside a root folder, but not the other way around
+        reader_folder = Settings().sv.reader_folder
+        if reader_folder and folder_is_inside_folder(reader_folder, folder):
             raise RootFolderInvalid(folder)
 
         root_folder_id = get_db().execute(

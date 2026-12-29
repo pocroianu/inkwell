@@ -37,6 +37,7 @@ const ViewEls = {
 		rename: document.querySelector('#rename-button'),
 		convert: document.querySelector('#convert-button'),
 		export_metadata: document.querySelector('#export-metadata-button'),
+		export_reader: document.querySelector('#export-reader-button'),
 		manage: document.querySelector('#manage-button'),
 		files: document.querySelector('#files-button'),
 		edit: document.querySelector('#edit-button'),
@@ -323,6 +324,18 @@ function exportMetadata(api_key) {
 
 	sendAPI('POST', '/system/tasks', api_key, {}, {
 		cmd: 'mass_export_metadata',
+		volume_id: volume_id
+	});
+};
+
+function exportReader(api_key) {
+	const button_info = task_to_button[`export_reader#${volume_id}`];
+	const icon = button_info.button.querySelector('img');
+	icon.src = button_info.loading_icon;
+	icon.classList.add('spinning');
+
+	sendAPI('POST', '/system/tasks', api_key, {}, {
+		cmd: 'export_reader',
 		volume_id: volume_id
 	});
 };
@@ -1033,6 +1046,7 @@ usingApiKey()
 	ViewEls.tool_bar.rename.onclick = e => showRename(api_key);
 	ViewEls.tool_bar.convert.onclick = e => showConvert(api_key);
 	ViewEls.tool_bar.export_metadata.onclick = e => exportMetadata(api_key);
+	ViewEls.tool_bar.export_reader.onclick = e => exportReader(api_key);
 	ViewEls.tool_bar.manage.onclick = e => showManageIssues(api_key);
 	ViewEls.tool_bar.edit.onclick = e => showEdit(api_key);
 

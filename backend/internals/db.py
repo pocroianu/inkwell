@@ -18,8 +18,8 @@ from typing import Any, Dict, Iterable, Iterator, List, Type, Union
 from flask import g
 
 from backend.base.definitions import (Constants, DateType, DownloadType,
-                                      FileDate, ProxyType, SeedingHandling,
-                                      SpecialVersion, T)
+                                      FileDate, ProxyType, ReaderLinkMode,
+                                      SeedingHandling, SpecialVersion, T)
 from backend.base.files import create_folder, folder_path
 from backend.base.helpers import CommaList, current_thread_id
 from backend.base.logging import LOGGER, set_log_level
@@ -376,6 +376,7 @@ def setup_db_adapters_and_converters() -> None:
     register_adapter(ProxyType, lambda e: e.value)
     register_adapter(FileDate, lambda e: e.value)
     register_adapter(SeedingHandling, lambda e: e.value)
+    register_adapter(ReaderLinkMode, lambda e: e.value)
     register_adapter(SpecialVersion, lambda e: e.value)
     register_adapter(DateType, lambda e: e.value)
     register_adapter(DownloadType, lambda e: e.value)
@@ -550,6 +551,12 @@ CREATE TABLE IF NOT EXISTS download_queue(
     FOREIGN KEY (external_client_id) REFERENCES external_download_clients(id),
     FOREIGN KEY (volume_id) REFERENCES volumes(id)
 );
+CREATE TABLE IF NOT EXISTS imported_downloads(
+    download_id INTEGER PRIMARY KEY,
+
+    FOREIGN KEY (download_id) REFERENCES download_queue(id)
+        ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS download_history(
     web_link TEXT,
     web_title TEXT,
@@ -622,5 +629,31 @@ CREATE TABLE IF NOT EXISTS status(
     timestamp INTEGER NOT NULL,
     expires_at INTEGER,
     PRIMARY KEY (status_type, subtype)
+);
+CREATE TABLE IF NOT EXISTS reader_files(
+    filepath TEXT PRIMARY KEY,
+    reader_folder TEXT NOT NULL,
+    volume_comicvine_id INTEGER NOT NULL,
+    issue_comicvine_id INTEGER NOT NULL,
+
+    source_path TEXT NOT NULL,
+    source_size INTEGER NOT NULL,
+    source_mtime INTEGER NOT NULL,
+
+    size INTEGER NOT NULL,
+    mtime INTEGER NOT NULL,
+    linked_inode TEXT,
+    sidecar_hash VARCHAR(64),
+
+    UNIQUE (reader_folder, issue_comicvine_id)
+);
+CREATE INDEX IF NOT EXISTS reader_files_volume_index
+    ON reader_files(reader_folder, volume_comicvine_id);
+CREATE TABLE IF NOT EXISTS reader_metadata(
+    issue_comicvine_id INTEGER PRIMARY KEY,
+    writers TEXT NOT NULL,
+    store_date VARCHAR(10),
+    cover_date VARCHAR(10),
+    fetched_at INTEGER NOT NULL
 );
 """

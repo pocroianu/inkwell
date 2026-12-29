@@ -16,7 +16,13 @@ const inputs = {
 	'chmod_folder': document.querySelector('#chmod-folder-input'),
 	'chown_group': document.querySelector('#chown-group-input'),
 	'convert_input': document.querySelector('#convert-input'),
-	'extract_input': document.querySelector('#extract-input')
+	'extract_input': document.querySelector('#extract-input'),
+	'import_monitored_input': document.querySelector('#import-monitored-input'),
+	'reader_folder_input': document.querySelector('#reader-folder-input'),
+	'reader_link_mode_input': document.querySelector('#reader-link-mode-input'),
+	'reader_sidecar_input': document.querySelector('#reader-sidecar-input'),
+	'reader_webhook_url_input': document.querySelector('#reader-webhook-url-input'),
+	'reader_webhook_token_input': document.querySelector('#reader-webhook-token-input')
 };
 
 //
@@ -43,6 +49,12 @@ function fillSettings(api_key) {
 		inputs.chown_group.value = json.result.chown_group;
 		inputs.convert_input.checked = json.result.convert;
 		inputs.extract_input.checked = json.result.extract_issue_ranges;
+		inputs.import_monitored_input.checked = json.result.import_only_monitored;
+		inputs.reader_folder_input.value = json.result.reader_folder;
+		inputs.reader_link_mode_input.value = json.result.reader_link_mode;
+		inputs.reader_sidecar_input.checked = json.result.export_reader_sidecar;
+		inputs.reader_webhook_url_input.value = json.result.reader_webhook_url;
+		inputs.reader_webhook_token_input.value = json.result.reader_webhook_token;
 
 		fillConvert(api_key, json.result.format_preference);
 	});
@@ -57,6 +69,11 @@ function saveSettings(api_key) {
 	inputs.file_naming_vai_input.classList.remove('error-input');
 	inputs.chmod_folder.classList.remove('error-input');
 	inputs.chown_group.classList.remove('error-input');
+	inputs.reader_folder_input.classList.remove('error-input');
+	inputs.reader_webhook_url_input.classList.remove('error-input');
+	inputs.reader_webhook_token_input.classList.remove('error-input');
+	const reader_folder_error = document.querySelector('#reader-folder-error');
+	hide([reader_folder_error]);
 	const data = {
 		'rename_downloaded_files': inputs.renaming_input.checked,
 		'replace_illegal_characters': inputs.replace_illegal_characters.checked,
@@ -77,6 +94,12 @@ function saveSettings(api_key) {
 		'convert': inputs.convert_input.checked,
 		'extract_issue_ranges': inputs.extract_input.checked,
 		'format_preference': convert_preference,
+		'import_only_monitored': inputs.import_monitored_input.checked,
+		'reader_folder': inputs.reader_folder_input.value,
+		'reader_link_mode': inputs.reader_link_mode_input.value,
+		'export_reader_sidecar': inputs.reader_sidecar_input.checked,
+		'reader_webhook_url': inputs.reader_webhook_url_input.value,
+		'reader_webhook_token': inputs.reader_webhook_token_input.value,
 	};
 	sendAPI('PUT', '/settings', api_key, {}, data)
 	.then(response => 
@@ -100,6 +123,16 @@ function saveSettings(api_key) {
 					inputs.chmod_folder.classList.add('error-input');
 				else if (e.result.key === 'chown_group')
 					inputs.chown_group.classList.add('error-input');
+				else if (e.result.key === 'reader_folder') {
+					inputs.reader_folder_input.classList.add('error-input');
+					hide([], [reader_folder_error]);
+				} else if (e.result.key === 'reader_webhook_url')
+					inputs.reader_webhook_url_input.classList.add('error-input');
+				else if (e.result.key === 'reader_webhook_token')
+					inputs.reader_webhook_token_input.classList.add('error-input');
+			} else if (e.error === 'FolderNotFound') {
+				inputs.reader_folder_input.classList.add('error-input');
+				hide([], [reader_folder_error]);
 			} else
 				console.log(e.error);
 		});
@@ -159,6 +192,18 @@ function runFileProcessingMassEditor(e, api_key) {
 		}, 2000)
 	})
 }
+
+//
+// Reader
+//
+function exportAllToReader(e, api_key) {
+	const button = e.target;
+	const original_text = 'Export all volumes to reader';
+	sendAPI('POST', '/system/tasks', api_key, {}, {cmd: 'export_reader_all'})
+	.then(response => button.innerText = 'Task added')
+	.catch(error => button.innerText = 'Failed')
+	.finally(() => setTimeout(() => button.innerText = original_text, 2000));
+};
 
 //
 // Convert
@@ -420,6 +465,7 @@ usingApiKey()
 	document.querySelector('#mass-edit-file-date').onclick = e => runFileProcessingMassEditor(e, api_key);
 	document.querySelector('#mass-edit-file-permissions').onclick = e => runFileProcessingMassEditor(e, api_key);
 	document.querySelector('#mass-edit-file-ownership').onclick = e => runFileProcessingMassEditor(e, api_key);
+	document.querySelector('#export-reader-all').onclick = e => exportAllToReader(e, api_key);
 	document.querySelector('#add-folder').onclick = e => addRootFolder(api_key);
 	document.querySelector('#folder-input').onkeydown = e => e.code === 'Enter' ? addRootFolder(api_key) : null;
 });
