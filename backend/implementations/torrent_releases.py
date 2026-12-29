@@ -49,7 +49,7 @@ def is_vip_release(title: str) -> bool:
     Returns:
         bool: Whether it has the marker.
     """
-    return vip_regex.search(title) is not None
+    return vip_regex.search(' '.join(title.split())) is not None
 
 
 def clean_release_title(title: str) -> str:
@@ -67,6 +67,8 @@ def clean_release_title(title: str) -> str:
     Returns:
         str: The cleaned title.
     """
+    # The regexes are very slow for a lot of whitespace
+    title = ' '.join(title.split())
     result = vip_regex.sub('', title).strip()
     without_flags = release_flags_regex.sub('', result)
     if without_flags != result:

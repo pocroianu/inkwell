@@ -4,6 +4,7 @@ import unittest
 from os import makedirs
 from os.path import dirname, join
 from tempfile import TemporaryDirectory
+from time import monotonic
 from unittest.mock import patch
 
 from backend.implementations.pack_import import (ImportFailure,
@@ -26,6 +27,13 @@ class titles(unittest.TestCase):
             self.assertTrue(is_vip_release(title), title)
         for title in ('VIP #1 (2001)', 'The VIP Treatment', 'Example'):
             self.assertFalse(is_vip_release(title), title)
+
+    def test_whitespace(self):
+        title = f'Example {" " * 30000}#1 {" " * 30000}[VIP]'
+        start = monotonic()
+        self.assertTrue(is_vip_release(title))
+        self.assertEqual(clean_release_title(title), 'Example #1')
+        self.assertLess(monotonic() - start, 3)
 
     def test_cleaning(self):
         for title, result in (

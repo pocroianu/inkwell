@@ -19,8 +19,8 @@ from backend.base.helpers import (AsyncSession, CommaList,
                                   Session, build_magnet_link)
 from backend.base.logging import LOGGER
 from backend.implementations.indexer_client_manager import (
-    BaseIndexerClient, IndexerClients, parse_feed_date, parse_feed_number,
-    process_quietly)
+    BaseIndexerClient, IndexerClients, clean_feed_title, parse_feed_date,
+    parse_feed_number, process_quietly)
 from backend.implementations.indexer_throttle import indexer_throttle
 from backend.implementations.torrent_file import (DEFAULT_RATE_LIMIT_PAUSE,
                                                   parse_retry_after,
@@ -141,7 +141,7 @@ class TorznabIndexer(BaseIndexerClient):
         }
 
         # Title
-        title = item.findtext("title")
+        title = clean_feed_title(item.findtext("title"))
         if not title:
             return None
 
@@ -193,7 +193,7 @@ class TorznabIndexer(BaseIndexerClient):
 
         # Extract title without author if it's available, as they could be hard
         # to tell apart
-        book_title = torznab_keys.get("booktitle", "")
+        book_title = clean_feed_title(torznab_keys.get("booktitle"))
         if not (book_title and title.startswith(book_title)):
             book_title = clean_release_title(title)
 
