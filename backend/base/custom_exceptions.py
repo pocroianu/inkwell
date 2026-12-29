@@ -320,6 +320,35 @@ class DatabaseFileNotFound(KapowarrException):
         }
 
 
+class DatabaseTooNew(Exception):
+    "The database is made by a newer version, so it can't be used"
+
+    def __init__(
+        self,
+        db_file: str,
+        version: int,
+        inkwell_version: int,
+        supported_version: int,
+        supported_inkwell_version: int
+    ) -> None:
+        if version > supported_version:
+            reason = (
+                f"it has Kapowarr database version {version}, while up to "
+                f"version {supported_version} is supported"
+            )
+        else:
+            reason = (
+                f"it has Inkwell database version {inkwell_version}, while up "
+                f"to version {supported_inkwell_version} is supported"
+            )
+        super().__init__(
+            f"Can't use the database {db_file}: {reason}. It is not changed. "
+            "Use a newer version of Inkwell, or put back a backup from before "
+            "the database was upgraded."
+        )
+        return
+
+
 # region Rootfolders
 class RootFolderNotFound(KapowarrException):
     "Rootfolder with given ID not found"

@@ -1,12 +1,17 @@
 # -*- coding: utf-8 -*-
 
 from asyncio import run
-from typing import Callable, Dict, List
+from re import compile
+from sqlite3 import Connection, DatabaseError
+from typing import Callable, Dict, List, Tuple, Union
 
 from backend.base.definitions import DownloadType, GCDownloadService
 from backend.base.helpers import CommaList
 from backend.base.logging import LOGGER
-from backend.internals.db import get_db, iter_commit
+from backend.internals.db import commit, get_db
+
+# Broken by treating it as a path on our own system
+broken_windows_path_regex = compile(r'.*/([A-Za-z]:[\\/].*?)[\\/]*')
 
 
 # region Handler
@@ -15,9 +20,19 @@ class DatabaseMigrationHandler:
     To add a migration, simply write the funtion and decorate it with
     `register_handler(...)`. The `migrate(...)` method will take care of running
     it.
+
+    There are two version numbers. The first one is of the database of Kapowarr,
+    which we share. The second one is only of Inkwell. That way, a migration that
+    Kapowarr adds later can't be confused with one of ours. Migrations of Inkwell
+    are registered with `register_inkwell_handler(...)` and run after the ones of
+    Kapowarr.
     """
 
+    VERSION_KEY = "database_version"
+    INKWELL_VERSION_KEY = "inkwell_database_version"
+
     handlers: Dict[int, Callable[[], None]] = {}
+    inkwell_handlers: Dict[int, Callable[[], None]] = {}
 
     @classmethod
     def register_handler(cls, start_version: int):
@@ -42,13 +57,107 @@ class DatabaseMigrationHandler:
         return wrapper
 
     @classmethod
+    def register_inkwell_handler(cls, start_version: int):
+        """Register a database migrator that is specific to Inkwell. It should
+        be possible to run it on a database that has the changes already.
+
+        Args:
+            start_version (int): The Inkwell database version that it migrates
+                _from_. A database of Kapowarr has version 0.
+
+        Raises:
+            RuntimeError: A database migration with the given start_version is
+                already registered.
+        """
+        def wrapper(migrator: Callable[[], None]):
+            if start_version in cls.inkwell_handlers:
+                raise RuntimeError(
+                    "Inkwell database migration with start version "
+                    f"{start_version} registered multiple times"
+                )
+            cls.inkwell_handlers[start_version] = migrator
+            return migrator
+        return wrapper
+
+    @classmethod
     def latest_db_version(cls) -> int:
-        """Get the latest database version supported.
+        """Get the latest version of a Kapowarr database that is supported.
 
         Returns:
             int: The version.
         """
         return max(cls.handlers) + 1
+
+    @classmethod
+    def latest_inkwell_db_version(cls) -> int:
+        """Get the latest Inkwell database version supported.
+
+        Returns:
+            int: The version.
+        """
+        return max(cls.inkwell_handlers) + 1
+
+    @classmethod
+    def get_versions(
+        cls,
+        connection: Connection
+    ) -> Tuple[Union[int, None], int]:
+        """Get the versions of any database, without changing it.
+
+        Args:
+            connection (Connection): The connection with the database.
+
+        Raises:
+            DatabaseError: It's not a database with settings in it.
+
+        Returns:
+            Tuple[Union[int, None], int]: The version of the Kapowarr database,
+                or `None` if it doesn't have one, and the Inkwell database
+                version, which is 0 if it's not a database of Inkwell yet.
+        """
+        versions = {
+            key: value
+            for key, value in connection.execute(
+                "SELECT key, value FROM config WHERE key IN (?, ?);",
+                (cls.VERSION_KEY, cls.INKWELL_VERSION_KEY)
+            ).fetchall()
+        }
+        for value in versions.values():
+            if not isinstance(value, int):
+                raise DatabaseError("Database has an invalid version")
+
+        return (
+            versions.get(cls.VERSION_KEY),
+            versions.get(cls.INKWELL_VERSION_KEY, 0)
+        )
+
+    @classmethod
+    def is_too_new(cls, version: int, inkwell_version: int) -> bool:
+        """Whether a database is made by a newer version than this one.
+
+        Args:
+            version (int): The version of the Kapowarr database.
+            inkwell_version (int): The Inkwell database version.
+
+        Returns:
+            bool: Whether that is the case.
+        """
+        return (
+            version > cls.latest_db_version()
+            or inkwell_version > cls.latest_inkwell_db_version()
+        )
+
+    @classmethod
+    def mark_as_adopted(cls) -> None:
+        """Make sure that all migrations of Inkwell are run on a database that
+        was made by Kapowarr. Should be called before the default settings are
+        inserted, as those have the latest version."""
+        get_db().execute(
+            "INSERT OR IGNORE INTO config(key, value) VALUES (?, 0);",
+            (cls.INKWELL_VERSION_KEY,)
+        )
+        commit()
+        return
 
     @classmethod
     def is_first_startup(cls) -> bool:
@@ -101,38 +210,50 @@ class DatabaseMigrationHandler:
     @classmethod
     def migrate(cls) -> None:
         """
-        Migrate a Kapowarr database from its current version to the newest
-        version supported by the Kapowarr version installed.
+        Migrate a database from its current version to the newest version
+        supported by the Inkwell version installed.
         """
         from backend.internals.settings import Settings
 
         s = Settings()
-        current_db_version = s.sv.database_version
-        newest_version = cls.latest_db_version()
-
-        if current_db_version > newest_version:
-            LOGGER.warning(
-                "Database is for newer version of Inkwell"
+        has_migrated = False
+        for key, handlers, current_version, newest_version in (
+            (
+                cls.VERSION_KEY, cls.handlers,
+                s.sv.database_version, cls.latest_db_version()
+            ),
+            (
+                cls.INKWELL_VERSION_KEY, cls.inkwell_handlers,
+                s.sv.inkwell_database_version, cls.latest_inkwell_db_version()
             )
-            return
-
-        if current_db_version == newest_version:
-            return
-
-        LOGGER.info("Migrating database to newer version...")
-        LOGGER.debug(
-            "Database migration: %d -> %d",
-            current_db_version, newest_version
-        )
-
-        for start_version in iter_commit(
-            range(current_db_version, newest_version)
         ):
-            if start_version not in cls.handlers:
+            if current_version >= newest_version:
                 continue
 
-            cls.handlers[start_version]()
-            s.update({"database_version": start_version + 1})
+            LOGGER.info("Migrating database to newer version...")
+            LOGGER.debug(
+                "Database migration of %s: %d -> %d",
+                key, current_version, newest_version
+            )
+            has_migrated = True
+            commit()
+
+            for start_version in range(current_version, newest_version):
+                if start_version not in handlers:
+                    continue
+
+                handlers[start_version]()
+                # Together with the changes of the migration. Not using the
+                # settings for this, because that checks other settings too.
+                get_db().execute(
+                    "UPDATE config SET value = ? WHERE key = ?;",
+                    (start_version + 1, key)
+                )
+                commit()
+                s.clear_cache()
+
+        if not has_migrated:
+            return
 
         get_db().execute("VACUUM;")
         s.clear_cache()
@@ -1332,9 +1453,18 @@ def _migrate_add_issue_site_url() -> None:
     return
 
 
-@DatabaseMigrationHandler.register_handler(53)
+# region Inkwell
+@DatabaseMigrationHandler.register_inkwell_handler(0)
 def _migrate_add_download_client_category() -> None:
     cursor = get_db()
+    if any(
+        column["name"] == "category"
+        for column in cursor.execute(
+            "PRAGMA table_info(external_download_clients);"
+        ).fetchall()
+    ):
+        return
+
     cursor.execute(
         "ALTER TABLE external_download_clients ADD COLUMN category VARCHAR(255);"
     )
@@ -1350,7 +1480,7 @@ def _migrate_add_download_client_category() -> None:
     return
 
 
-@DatabaseMigrationHandler.register_handler(54)
+@DatabaseMigrationHandler.register_inkwell_handler(1)
 def _migrate_add_torrent_file_support() -> None:
     cursor = get_db()
 
@@ -1390,7 +1520,7 @@ def _migrate_add_torrent_file_support() -> None:
     return
 
 
-@DatabaseMigrationHandler.register_handler(55)
+@DatabaseMigrationHandler.register_inkwell_handler(2)
 def _migrate_remove_api_keys_from_links() -> None:
     from backend.base.helpers import get_link_identity
 
@@ -1428,6 +1558,39 @@ def _migrate_remove_api_keys_from_links() -> None:
                     row["web_link"] if is_web_link else row["download_link"]
                 ),
                 None if is_web_link else row["web_link"],
+                row["id"]
+            )
+        )
+
+    return
+
+
+@DatabaseMigrationHandler.register_inkwell_handler(3)
+def _migrate_folders_for_remote_mappings() -> None:
+    from backend.base.helpers import force_suffix
+
+    cursor = get_db()
+
+    # The default value didn't end with a slash, unlike the mappings
+    folder = cursor.execute(
+        "SELECT value FROM config WHERE key = 'download_folder';"
+    ).exists()
+    if folder:
+        cursor.execute(
+            "UPDATE config SET value = ? WHERE key = 'download_folder';",
+            (force_suffix(folder),)
+        )
+
+    for row in cursor.execute(
+        "SELECT id, remote_path FROM remote_mappings;"
+    ).fetchall():
+        match = broken_windows_path_regex.fullmatch(row["remote_path"])
+        if match is None:
+            continue
+        cursor.execute(
+            "UPDATE remote_mappings SET remote_path = ? WHERE id = ?;",
+            (
+                match.group(1) + ('\\' if '\\' in match.group(1) else '/'),
                 row["id"]
             )
         )

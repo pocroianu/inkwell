@@ -64,7 +64,7 @@ def _main(
     """
     from backend.base.archives import (ArchiveToolMissing,
                                        is_archive_tool_installed)
-    from backend.base.custom_exceptions import InvalidKeyValue
+    from backend.base.custom_exceptions import DatabaseTooNew, InvalidKeyValue
     from backend.base.definitions import ProxyType
     from backend.base.helpers import (apply_proxy, build_proxy_url,
                                       check_min_python_version)
@@ -97,7 +97,11 @@ def _main(
     IndexerClients.trigger_client_registration()
     QueryBuilders.trigger_builder_registration()
 
-    set_db_location(db_folder)
+    try:
+        set_db_location(db_folder)
+    except DatabaseTooNew as e:
+        LOGGER.error('%s', e)
+        exit(1)
 
     SERVER = Server()
     with SERVER.app.app_context():

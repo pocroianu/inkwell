@@ -267,9 +267,9 @@ def validate_db_file(db_file: str) -> None:
         ).fetchone():
             raise InvalidDatabaseFile(db_file, invalid)
 
-        version = connection.execute(
-            "SELECT value FROM config WHERE key = 'database_version' LIMIT 1;"
-        ).fetchone()
+        version, inkwell_version = DatabaseMigrationHandler.get_versions(
+            connection
+        )
         for table in ('volumes', 'issues', 'files', 'root_folders'):
             if not connection.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?;",
@@ -283,10 +283,10 @@ def validate_db_file(db_file: str) -> None:
     finally:
         connection.close()
 
-    if version is None or not isinstance(version[0], int):
+    if version is None:
         raise InvalidDatabaseFile(db_file, invalid)
 
-    if version[0] > DatabaseMigrationHandler.latest_db_version():
+    if DatabaseMigrationHandler.is_too_new(version, inkwell_version):
         raise InvalidDatabaseFile(
             db_file,
             InvalidDatabaseReason.VERSION_NOT_SUPPORTED
