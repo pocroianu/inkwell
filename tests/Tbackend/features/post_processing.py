@@ -1,0 +1,551 @@
+import unittest
+from io import BytesIO
+from os import mkdir, stat, walk
+from os.path import exists, getsize, isfile, join
+from subprocess import run
+from types import SimpleNamespace
+from unittest.mock import patch
+from zipfile import ZipFile
+
+from backend.base.definitions import (DownloadClientIdentifier, DownloadState,
+                                      SpecialVersion, StatusType)
+from backend.base.files import folder_path
+from backend.base.helpers import can_run_64bit_executable
+from backend.features.post_processing import (PostProcessor,
+                                              PostProcessorExternalComplete,
+                                              PostProcessorExternalCopySeeding)
+from backend.internals.db import commit, get_db
+from backend.internals.status import StatusHandlers
+from tests.Tbackend.library_env import LibraryTestCase, comic
+
+
+class DownloadTestCase(LibraryTestCase):
+    def make_download(
+        self, source, volume_id, issue_id=None, covered_issues=None,
+        forced=False, identifier=DownloadClientIdentifier.TORRENT
+    ):
+        download_id = get_db().execute("""
+            INSERT INTO download_queue(
+                volume_id, client_type, download_link, force_original_name,
+                source_type, source_name
+            ) VALUES (?, 'x', 'x', ?, 'x', 'x');
+            """,
+            (volume_id, forced)
+        ).lastrowid
+        commit()
+        return SimpleNamespace(
+            id=download_id, volume_id=volume_id, issue_id=issue_id,
+            covered_issues=covered_issues, files=[source],
+            filename_body='The Download', title='The Download',
+            identifier=identifier, state=DownloadState.IMPORTING_STATE,
+            web_link=None, web_title=None, web_sub_title=None,
+            source_name='Source', download_link='link', download_service=None
+        )
+
+    def make_folder_pack(self, files, name='Invincible Pack'):
+        folder = join(self.dir, 'torrents', name)
+        for file, content in files.items():
+            self.write(join(folder, file), content)
+        return folder
+
+    def make_zip_pack(self, files, name='pack.zip'):
+        path = join(self.downloads, name)
+        with ZipFile(path, 'w') as zip:
+            for file, content in files.items():
+                zip.writestr(file, content)
+        return path
+
+    def snapshot(self, folder):
+        result = {}
+        for base, _, files in walk(folder):
+            s = stat(base)
+            result[base] = (s.st_mtime_ns, s.st_mode)
+            for file in files:
+                path = join(base, file)
+                s = stat(path)
+                with open(path, 'rb') as f:
+                    result[path] = (
+                        s.st_mtime_ns, s.st_ctime_ns, s.st_mode, s.st_nlink,
+                        f.read()
+                    )
+        return result
+
+    def history(self):
+        return [row[0] for row in get_db().execute(
+            "SELECT success FROM download_history;"
+        ).fetchall()]
+
+    def library(self, volume_id):
+        return self.tree(get_db().execute(
+            "SELECT folder FROM volumes WHERE id = ?;", (volume_id,)
+        ).fetchone()[0])
+
+    def assert_failed(self, volume_id, source):
+        self.assertEqual(self.library(volume_id), [])
+        self.assertTrue(exists(source))
+        self.assertEqual(self.history(), [0])
+        self.assertTrue(
+            StatusHandlers().problem_reported(StatusType.IMPORT_FAILED)
+        )
+        self.assertEqual(self.tree(self.downloads), [
+            f for f in self.tree(self.downloads) if not f.startswith('.')
+        ])
+
+
+class torrent_packs(DownloadTestCase):
+    def test_chronology_pack_with_one_wanted(self):
+        volume_id = self.add_volume(
+            'Marvel Comics', 1939, [1], date='1939-10-01'
+        )
+        source = self.make_folder_pack({
+            '001 - Marvel Comics #1 (1939-10).cbz': comic(filler='wanted'),
+            **{
+                f'{n:03} - Marvel Mystery Comics #{n} (1939-12).cbz': None
+                for n in range(2, 120)
+            },
+            '120 - Daring Mystery Comics #1 (1940-01).cbz': None,
+            'info.txt': b'text'
+        }, 'Marvel Chronology')
+        before = self.snapshot(source)
+
+        download = self.make_download(source, volume_id, issue_id=1)
+        pp = PostProcessorExternalCopySeeding(download)
+        pp.seeding()
+
+        files = self.library(volume_id)
+        self.assertEqual(len(files), 1)
+        self.assertNotIn('001 -', files[0])
+        self.assertEqual(self.downloaded(volume_id), ['1'])
+        self.assertEqual(self.history(), [1])
+        self.assertEqual(download.files, [source])
+
+        pp.success()
+        self.assertEqual(self.snapshot(source), before)
+        self.assertEqual(self.tree(self.downloads), [])
+
+    def test_first_ten_of_run_with_trades_and_variants(self):
+        volume_id = self.add_volume(
+            'Invincible', 2003, range(1, 145), monitored=range(1, 11)
+        )
+        files = {
+            f'Issues/Invincible {n:03} (2003) (digital).cbz': None
+            for n in range(1, 145)
+        }
+        files.update({
+            f'Trades/Invincible {n:02} (2003).cbz': comic(60)
+            for n in range(1, 5)
+        })
+        files.update({
+            f'Invincible v{n:02} (2003) (TPB).cbz': comic(60)
+            for n in range(1, 5)
+        })
+        files.update({
+            f'Issues/Invincible {n:03} (2003) (Variant Cover).cbz': comic(1)
+            for n in range(1, 20)
+        })
+        files['Issues/Invincible 003 (2003) (Variant).cbz'] = comic(12, 'x' * 99)
+        files['Spin-offs/Invincible Universe 001 (2003).cbz'] = None
+        source = self.make_folder_pack(files)
+
+        PostProcessorExternalCopySeeding(
+            self.make_download(source, volume_id, covered_issues=(1.0, 144.0))
+        ).seeding()
+
+        self.assertEqual(
+            self.downloaded(volume_id), [str(n) for n in range(1, 11)]
+        )
+        self.assertEqual(len(self.library(volume_id)), 10)
+        for file in self.library(volume_id):
+            # So not a trade, cover or variant
+            self.assertEqual(
+                getsize(join(self.root, 'Volume Invincible', file)),
+                len(comic())
+            )
+
+    def test_only_covers_is_not_an_issue(self):
+        volume_id = self.add_volume('Invincible', 2003, [1, 2])
+        source = self.make_folder_pack({
+            'Invincible 001 (2003) (variant).cbz': comic(1),
+            'Invincible 002 (2003).cbz': None,
+            'covers/001.jpg': b'image'
+        })
+        PostProcessorExternalCopySeeding(
+            self.make_download(source, volume_id)
+        ).seeding()
+        self.assertEqual(self.downloaded(volume_id), ['2'])
+
+    def test_nothing_matches(self):
+        volume_id = self.add_volume('Invincible', 2003, [1, 2])
+        source = self.make_folder_pack({
+            f'Something Else {n:03} (2003).cbz': None for n in range(1, 4)
+        })
+        before = self.snapshot(source)
+        for keep in (True, False):
+            with patch(
+                'backend.features.post_processing.getattr',
+                return_value=keep, create=True
+            ):
+                get_db().execute("DELETE FROM download_history;")
+                pp = PostProcessorExternalCopySeeding(
+                    self.make_download(source, volume_id)
+                )
+                pp.seeding()
+                self.assert_failed(volume_id, source)
+                pp.success()
+                self.assert_failed(volume_id, source)
+        self.assertEqual(self.snapshot(source), before)
+
+    def test_setting_off_keeps_all_matches_but_not_the_rest(self):
+        self.settings(import_only_monitored=False)
+        volume_id = self.add_volume('Invincible', 2003, range(1, 6), [1])
+        source = self.make_folder_pack({
+            **{f'Invincible {n:03} (2003).cbz': None for n in range(1, 6)},
+            'Something Else 001 (2003).cbz': None
+        })
+        PostProcessorExternalCopySeeding(
+            self.make_download(source, volume_id)
+        ).seeding()
+        self.assertEqual(len(self.downloaded(volume_id)), 5)
+        self.assertEqual(len(self.library(volume_id)), 5)
+
+    def test_setting_off_nothing_matches(self):
+        self.settings(import_only_monitored=False)
+        volume_id = self.add_volume('Invincible', 2003, [1])
+        source = self.make_folder_pack({
+            'Other 001 (2003).cbz': None, 'Other 002 (2003).cbz': None
+        })
+        PostProcessorExternalCopySeeding(
+            self.make_download(source, volume_id)
+        ).seeding()
+        self.assert_failed(volume_id, source)
+
+    def test_not_imported_again(self):
+        volume_id = self.add_volume('Invincible', 2003, [1, 2])
+        source = self.make_folder_pack({
+            'Invincible 001 (2003).cbz': None, 'Invincible 002 (2003).cbz': None
+        })
+        download = self.make_download(source, volume_id, issue_id=1)
+        PostProcessorExternalCopySeeding(download).seeding()
+        # E.g. after a restart
+        PostProcessorExternalCopySeeding(download).seeding()
+        self.assertEqual(self.history(), [1])
+        self.assertEqual(len(self.library(volume_id)), 2)
+
+    def test_success_without_seeding_first(self):
+        volume_id = self.add_volume('Invincible', 2003, [1])
+        source = self.write(join(self.dir, 'torrents', 'x.cbz'))
+        PostProcessorExternalCopySeeding(
+            self.make_download(source, volume_id, issue_id=1, covered_issues=1.0)
+        ).success()
+        self.assertEqual(self.library(volume_id), ['The Download.cbz'])
+        self.assertEqual(self.downloaded(volume_id), ['1'])
+        self.assertTrue(exists(source))
+
+    def test_other_outcomes_keep_torrent_files(self):
+        volume_id = self.add_volume('Invincible', 2003, [1])
+        source = self.make_folder_pack({'Invincible 001 (2003).cbz': None})
+        for pp_class in (
+            PostProcessorExternalCopySeeding, PostProcessorExternalComplete
+        ):
+            for outcome in ('canceled', 'shutdown', 'failed', 'success'):
+                with self.subTest(pp=pp_class, outcome=outcome):
+                    pp = pp_class(self.make_download(source, volume_id))
+                    getattr(pp, outcome)()
+                    self.assertEqual(
+                        self.tree(source), ['Invincible 001 (2003).cbz']
+                    )
+
+    def test_torrent_files_deleted_when_not_kept(self):
+        volume_id = self.add_volume('Invincible', 2003, [1])
+        source = self.make_folder_pack({'Invincible 001 (2003).cbz': None})
+        pp = PostProcessorExternalCopySeeding(
+            self.make_download(source, volume_id)
+        )
+        with patch(
+            'backend.features.post_processing.getattr',
+            return_value=False, create=True
+        ):
+            pp.seeding()
+            self.assertTrue(exists(source))
+            pp.success()
+        self.assertFalse(exists(source))
+        self.assertEqual(self.downloaded(volume_id), ['1'])
+
+    def test_not_enough_space(self):
+        volume_id = self.add_volume('Invincible', 2003, [1])
+        source = self.make_folder_pack({
+            'Invincible 001 (2003).cbz': None, 'Other 001.cbz': None
+        })
+        with patch(
+            'backend.implementations.pack_import.has_free_space',
+            return_value=False
+        ):
+            PostProcessorExternalCopySeeding(
+                self.make_download(source, volume_id)
+            ).seeding()
+        self.assert_failed(volume_id, source)
+
+    def test_failed_copy_leaves_nothing(self):
+        volume_id = self.add_volume('Invincible', 2003, [1, 2])
+        source = self.make_folder_pack({
+            'Invincible 001 (2003).cbz': None, 'Invincible 002 (2003).cbz': None
+        })
+        from backend.base.atomic import copy_to_temp
+        with patch(
+            'backend.implementations.pack_import.copy_to_temp',
+            side_effect=[copy_to_temp(
+                join(source, 'Invincible 001 (2003).cbz'),
+                self.make_folder('library', 'Volume Invincible')
+            ), OSError(28, 'No space left on device')]
+        ):
+            PostProcessorExternalCopySeeding(
+                self.make_download(source, volume_id)
+            ).seeding()
+        self.assert_failed(volume_id, source)
+
+
+class selecting(DownloadTestCase):
+    def test_duplicates_use_format_preference_then_size(self):
+        volume_id = self.add_volume('Invincible', 2003, [1, 2])
+        self.settings(format_preference='cbz')
+        source = self.make_folder_pack({
+            'a/Invincible 001 (2003).cbz': comic(10, 'small'),
+            'b/Invincible 001 (2003).pdf': b'0' * 100_000,
+            'a/Invincible 002 (2003).cbz': comic(10),
+            'b/Invincible 002 (2003).cbz': comic(20)
+        })
+        PostProcessorExternalCopySeeding(
+            self.make_download(source, volume_id)
+        ).seeding()
+        files = self.library(volume_id)
+        self.assertEqual(len(files), 2)
+        sizes = [
+            getsize(join(self.root, 'Volume Invincible', f)) for f in files
+        ]
+        self.assertEqual(
+            sizes, [len(comic(10, 'small')), len(comic(20))]
+        )
+
+    def test_already_downloaded_unless_asked_for(self):
+        volume_id = self.add_volume('Invincible', 2003, [1, 2, 3], [1, 2])
+        files = {
+            f'Invincible {n:03} (2003).cbz': comic(filler='first')
+            for n in (1, 2)
+        }
+        PostProcessorExternalCopySeeding(self.make_download(
+            self.make_folder_pack(files, 'First'), volume_id
+        )).seeding()
+        before = self.snapshot(self.root)
+        names = self.library(volume_id)
+
+        files = {f'Invincible {n:03} (2003).cbz': comic(11) for n in (1, 2, 3)}
+        source = self.make_folder_pack(files, 'Second')
+        PostProcessorExternalCopySeeding(
+            self.make_download(source, volume_id)
+        ).seeding()
+        self.assertEqual(self.snapshot(self.root), before)
+        self.assertEqual(self.history(), [1, 0])
+
+        # Asked for issue replaces exactly that file
+        PostProcessorExternalCopySeeding(self.make_download(
+            source, volume_id, issue_id=self.issue_ids(volume_id)['2']
+        )).seeding()
+        self.assertEqual(self.library(volume_id), names)
+        after = self.snapshot(self.root)
+        path = join(self.root, 'Volume Invincible')
+        self.assertEqual(before[join(path, names[0])], after[join(path, names[0])])
+        self.assertEqual(after[join(path, names[1])][-1], comic(11))
+
+        # Forced download covers everything
+        PostProcessorExternalCopySeeding(self.make_download(
+            source, volume_id, covered_issues=(1.0, 3.0), forced=True
+        )).seeding()
+        self.assertEqual(self.downloaded(volume_id), ['1', '2', '3'])
+
+    def test_unknown_library_file_is_not_replaced(self):
+        volume_id = self.add_volume('Invincible', 2003, [1])
+        existing = self.write(
+            join(self.root, 'Volume Invincible', 'The Download.cbz'), b'mine'
+        )
+        source = self.write(join(self.dir, 'torrents', 'x.cbz'))
+        PostProcessorExternalCopySeeding(
+            self.make_download(source, volume_id, issue_id=1)
+        ).seeding()
+        with open(existing, 'rb') as f:
+            self.assertEqual(f.read(), b'mine')
+        self.assertEqual(
+            self.library(volume_id), ['The Download (1).cbz', 'The Download.cbz']
+        )
+
+    def test_range_file(self):
+        volume_id = self.add_volume('Invincible', 2003, range(1, 7), [1, 2, 3])
+        source = self.make_folder_pack({
+            'Invincible 001-003 (2003).cbz': comic(60),
+            'Invincible 001-006 (2003).cbz': comic(120)
+        })
+        PostProcessorExternalCopySeeding(
+            self.make_download(source, volume_id)
+        ).seeding()
+        self.assertEqual(self.downloaded(volume_id), ['1', '2', '3'])
+        self.assertEqual(len(self.library(volume_id)), 1)
+
+    def test_half_and_annual(self):
+        volume_id = self.add_volume('Invincible', 2003, ['0', '½', '1'])
+        annual_id = self.add_volume('Invincible Annual', 2003, [1])
+        source = self.make_folder_pack({
+            'Invincible #0 (2003).cbz': None,
+            'Invincible #½ (2003).cbz': None,
+            'Invincible Annual 01 (2003).cbz': None
+        })
+        for v in (volume_id, annual_id):
+            PostProcessorExternalCopySeeding(
+                self.make_download(source, v)
+            ).seeding()
+        self.assertEqual(self.downloaded(volume_id), ['0', '½'])
+        self.assertEqual(self.downloaded(annual_id), ['1'])
+
+    def test_only_file_with_other_number(self):
+        volume_id = self.add_volume('Invincible', 2003, [1, 2])
+        source = self.make_folder_pack({'Invincible 002 (2003).cbz': None})
+        PostProcessorExternalCopySeeding(
+            self.make_download(source, volume_id, issue_id=1)
+        ).seeding()
+        self.assert_failed(volume_id, source)
+
+    def test_page_folder(self):
+        volume_id = self.add_volume('Invincible', 2003, [1])
+        source = self.make_folder_pack({
+            f'page{n:02}.jpg': b'image' for n in range(10)
+        }, 'Invincible 001 (2003)')
+        PostProcessorExternalCopySeeding(
+            self.make_download(source, volume_id, issue_id=1)
+        ).seeding()
+        self.assertEqual(len(self.library(volume_id)), 10)
+        self.assertEqual(self.downloaded(volume_id), ['1'])
+
+    def test_trade(self):
+        volume_id = self.add_volume(
+            'Invincible', 2003, [1], special_version=SpecialVersion.TPB
+        )
+        source = self.make_folder_pack({
+            'Invincible 001 (2003).cbz': None,
+            'Invincible (2003) (TPB).cbz': comic(60)
+        })
+        PostProcessorExternalCopySeeding(
+            self.make_download(source, volume_id)
+        ).seeding()
+        self.assertEqual(self.downloaded(volume_id), ['1'])
+        self.assertEqual(len(self.library(volume_id)), 1)
+
+
+class direct_downloads(DownloadTestCase):
+    def import_direct(self, source, volume_id, **kwargs):
+        PostProcessor(self.make_download(
+            source, volume_id, identifier=DownloadClientIdentifier.DDL,
+            **kwargs
+        )).success()
+
+    def test_zip_pack(self):
+        volume_id = self.add_volume('Invincible', 2003, range(1, 30), [1, 2, 3])
+        nested = BytesIO()
+        with ZipFile(nested, 'w') as zip:
+            zip.writestr('Invincible 003 (2003).cbz', comic())
+        source = self.make_zip_pack({
+            **{
+                f'Invincible/Invincible {n:03} (2003).cbz': comic()
+                for n in range(1, 30) if n != 3
+            },
+            'more.zip': nested.getvalue(),
+            'Invincible 001 (2003) (cover).cbz': comic(1),
+            '__MACOSX/._Invincible 001 (2003).cbz': b'junk'
+        })
+        self.import_direct(source, volume_id)
+        self.assertEqual(self.downloaded(volume_id), ['1', '2', '3'])
+        self.assertEqual(len(self.library(volume_id)), 3)
+        self.assertEqual(self.tree(self.downloads), [])
+
+    def test_zip_pack_without_match_is_kept(self):
+        volume_id = self.add_volume('Invincible', 2003, [1])
+        source = self.make_zip_pack({
+            'Other 001.cbz': comic(), 'Other 002.cbz': comic()
+        })
+        self.import_direct(source, volume_id)
+        self.assert_failed(volume_id, source)
+
+    def test_names_in_zip_are_not_used_as_path(self):
+        self.settings(rename_downloaded_files=False)
+        volume_id = self.add_volume('Invincible', 2003, [1, 2])
+        source = self.make_zip_pack({
+            '../../../Invincible 001 (2003).cbz': comic(),
+            '..\\..\\Invincible 002 (2003).cbz': comic()
+        })
+        before = set(self.tree(self.dir))
+        self.import_direct(source, volume_id)
+        new = set(self.tree(self.dir)) - before
+        self.assertTrue(new)
+        for file in new:
+            if not file.startswith('test.db'):
+                self.assertTrue(file.startswith('library/Volume Invincible/'))
+        self.assertIn('1', self.downloaded(volume_id))
+
+    def test_damaged_pack_is_kept(self):
+        volume_id = self.add_volume('Invincible', 2003, [1, 2])
+        source = self.make_zip_pack({
+            'Invincible 001 (2003).cbz': comic(),
+            'Invincible 002 (2003).cbz': comic()
+        })
+        with open(source, 'r+b') as f:
+            f.seek(200)
+            f.write(b'damage')
+        self.import_direct(source, volume_id)
+        self.assert_failed(volume_id, source)
+
+    def test_page_archive_is_one_issue(self):
+        volume_id = self.add_volume('Invincible', 2003, [1])
+        source = self.write(join(self.downloads, 'x.cbr'))
+        self.import_direct(source, volume_id, issue_id=1, covered_issues=1.0)
+        # Also gets proper extension
+        self.assertEqual(self.library(volume_id), ['The Download.cbz'])
+        self.assertFalse(exists(source))
+
+    @unittest.skipUnless(can_run_64bit_executable(), 'No rar executable')
+    def test_rar_pack(self):
+        volume_id = self.add_volume('Invincible', 2003, range(1, 5), [2])
+        folder = self.make_folder('content', 'Sub [x] é')
+        for n in range(1, 5):
+            self.write(join(folder, f'Invincible {n:03} (2003).cbz'))
+        source = join(self.downloads, 'pack.rar')
+        result = run(
+            [
+                folder_path('backend', 'lib', 'rar_linux_64'),
+                'a', '-r', '-inul', source, 'Sub [x] é'
+            ],
+            cwd=join(self.dir, 'content')
+        )
+        if result.returncode != 0 or not isfile(source):
+            self.skipTest('Rar executable does not work')
+        self.import_direct(source, volume_id)
+        self.assertEqual(self.downloaded(volume_id), ['2'])
+        self.assertEqual(self.tree(self.downloads), [])
+
+    def test_usenet_folder_is_removed(self):
+        volume_id = self.add_volume('Invincible', 2003, [1])
+        source = join(self.downloads, 'job')
+        mkdir(source)
+        self.write(join(source, 'abcdef.cbz'))
+        PostProcessorExternalComplete(self.make_download(
+            source, volume_id, issue_id=1,
+            identifier=DownloadClientIdentifier.USENET
+        )).success()
+        self.assertEqual(self.downloaded(volume_id), ['1'])
+        self.assertFalse(exists(source))
+
+    def test_download_folder_itself_is_not_deleted(self):
+        volume_id = self.add_volume('Invincible', 2003, [1])
+        self.write(join(self.downloads, 'Invincible 001 (2003).cbz'))
+        PostProcessorExternalComplete(self.make_download(
+            self.downloads, volume_id, issue_id=1,
+            identifier=DownloadClientIdentifier.USENET
+        )).success()
+        self.assertEqual(self.downloaded(volume_id), ['1'])
+        self.assertTrue(exists(self.downloads))
