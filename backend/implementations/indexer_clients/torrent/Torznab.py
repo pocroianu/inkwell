@@ -253,7 +253,7 @@ class TorznabIndexer(BaseIndexerClient):
 
         try:
             root = ElementTree.XML(response_text)
-        except ElementTree.ParseError:
+        except (ElementTree.ParseError, ValueError):
             LOGGER.warning(
                 "Indexer %d returned an invalid response", self._id
             )
