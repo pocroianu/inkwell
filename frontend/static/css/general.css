@@ -72,14 +72,20 @@ noscript {
 	--dark-color: #464b51;
 
 	--accent-color: #3d4bb8;
-	--success-color: #54db68;
+	/* For text and icons on top of the accent color */
+	--accent-text-color: #ffffff;
+	/* For accents on top of a dark background */
+	--light-accent-color: #b3bcff;
+	--success-color: #2b8a3e;
 	--error-color: #db5461;
 	--warning-color: #ffa500;
 	--info-color: #5d9cec;
+	/* For text on top of the info and warning color */
+	--info-text-color: #202020;
 
 	--header-background-color: var(--accent-color);
 	--header-color: var(--light-color);
-	--tool-bar-color: var(--darker-color);
+	--tool-bar-color: #666b72;
 
 	--background-color: var(--off-light-color);
 	--hover-color: var(--dark-hover-color);
@@ -87,6 +93,7 @@ noscript {
 	--foreground-color: var(--light-color);
 	--text-color: var(--dark-color);
 	--dimmed-text-color: var(--darker-color);
+	--link-color: var(--accent-color);
 
 	--nav-background-color: var(--dark-color);
 	--nav-color: var(--light-color);
@@ -111,6 +118,7 @@ noscript {
 	--border-color: var(--mid-color);
 	--dimmed-text-color: var(--dimmed-light-color);
 	--text-color: var(--light-color);
+	--link-color: var(--light-accent-color);
 
 	--nav-background-color: var(--gray-color);
 	--nav-color: var(--light-color);
@@ -143,7 +151,8 @@ noscript {
 /*  */
 :root:not(.dark-mode) :where(
 	.icon-light-color,
-	.tool-bar
+	.tool-bar,
+	#toggle-nav
 ) img {
 	/* Equal to --light-color */
 	filter: invert(99%) sepia(31%) saturate(2%) hue-rotate(101deg) brightness(111%) contrast(100%);
@@ -152,8 +161,7 @@ noscript {
 :root:not(.dark-mode) :where(
 	.icon-dark-color,
 	.icon-text-color,
-	.window > section > .window-header,
-	#toggle-nav
+	.window > section > .window-header
 ) img {
 	/* Equal to --dark-color */
 	filter: invert(28%) sepia(9%) saturate(463%) hue-rotate(172deg) brightness(91%) contrast(88%);
@@ -163,16 +171,14 @@ noscript {
 	.icon-light-color,
 	.icon-text-color,
 	.tool-bar,
-	.window > section > .window-header
+	.window > section > .window-header,
+	#toggle-nav
 ) img {
 	/* Equal to --light-color */
 	filter: invert(97%) sepia(10%) saturate(337%) hue-rotate(164deg) brightness(94%) contrast(93%);
 }
 
-:root.dark-mode :where(
-	.icon-dark-color,
-	#toggle-nav
-) img {
+:root.dark-mode .icon-dark-color img {
 	/* Equal to --gray-color */
 	filter: invert(16%) sepia(0%) saturate(23%) hue-rotate(241deg) brightness(95%) contrast(97%);
 }
@@ -273,7 +279,7 @@ nav a {
 
 nav a:hover {
 	text-decoration: none;
-	color: var(--accent-color);
+	color: var(--light-accent-color);
 }
 
 nav svg {
@@ -287,7 +293,7 @@ nav svg {
 }
 
 .current-nav {
-	color: var(--accent-color);
+	color: var(--light-accent-color);
 }
 
 #task-queue {
@@ -306,7 +312,7 @@ nav svg {
 	margin-left: .3rem;
 	border-radius: 2px;
 	background-color: var(--accent-color);
-	color: var(--nav-background-color);
+	color: var(--accent-text-color);
 	font-size: .7rem;
 	font-weight: 700;
 }
@@ -405,7 +411,7 @@ main > *:not(.tool-bar-container) {
 	padding: 0rem .75rem;
 	border: 3px solid var(--accent-color);
 	background-color: var(--accent-color);
-	color: var(--tool-bar-color);
+	color: var(--accent-text-color);
 }
 
 #previous-page {
@@ -436,7 +442,7 @@ main > *:not(.tool-bar-container) {
 }
 
 .description a {
-	color: var(--accent-color);
+	color: var(--link-color);
 }
 
 .hidden {

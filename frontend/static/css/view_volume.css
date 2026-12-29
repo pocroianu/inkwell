@@ -81,17 +81,22 @@ This flows better for ARIA.
 	padding: .3rem;
 	border-radius: 3px;
 	background-color: var(--accent-color);
-	color: var(--nav-background-color);
+	color: var(--accent-text-color);
 
 	font-size: .9rem;
 }
 
 #volume-path {
 	white-space: pre-wrap;
+	overflow-wrap: anywhere;
 }
 
 #volume-description-mobile {
 	display: none;
+}
+
+.volume-mobile-description-container .description a {
+	color: var(--light-accent-color);
 }
 
 /*  */
@@ -258,7 +263,7 @@ td.peers-column > div {
 
 	padding: .125rem .25rem;
 	border-radius: 4px;
-	color: var(--nav-color);
+	color: var(--info-text-color);
 	background-color: var(--info-color);
 
 	text-wrap-mode: nowrap;
@@ -277,7 +282,7 @@ td.peers-column > div {
 	margin-left: .5rem;
 	padding: .125rem .25rem;
 	border-radius: 4px;
-	color: var(--nav-color);
+	color: var(--info-text-color);
 	background-color: var(--info-color);
 	white-space: nowrap;
 }
@@ -384,13 +389,14 @@ td.peers-column > div {
 
 #show-issue-match {
 	border: 1px solid var(--border-color);
+	color: var(--text-color);
 	transition: background-color 100ms linear,
 		color 100ms linear;
 }
 
 #manage-window:has(input[type="checkbox"]:checked) #show-issue-match {
 	background-color: var(--accent-color);
-	color: var(--nav-background-color);
+	color: var(--accent-text-color);
 }
 
 #submit-match-issues {
@@ -442,6 +448,7 @@ td.peers-column > div {
 #issue-info-selectors button {
 	padding: .5rem 1rem;
 	border-radius: 6px;
+	color: var(--accent-text-color);
 	background-color: var(--accent-color);
 }
 
