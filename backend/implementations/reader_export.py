@@ -10,13 +10,14 @@ doesn't look like that anymore, is never changed or deleted.
 """
 
 from asyncio import run
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from json import dumps, loads
 from os import W_OK, access, chmod, rename, rmdir, stat, stat_result
 from os.path import (abspath, basename, dirname, isdir, isfile, join, lexists,
                      realpath)
 from re import compile
+from sqlite3 import DatabaseError
 from threading import Lock, RLock, Timer
 from time import sleep, time
 from typing import Any, Dict, Iterable, List, Sequence, Set, Tuple, Union
@@ -330,7 +331,21 @@ class ReaderFile:
             """,
             self.__dict__
         )
-        commit()
+        _commit_now()
+        return
+
+    def move(self, filepath: str) -> None:
+        """Note down that the published file has a new name.
+
+        Args:
+            filepath (str): The new path to the file.
+        """
+        get_db().execute(
+            "UPDATE reader_files SET filepath = ? WHERE filepath = ?;",
+            (filepath, self.filepath)
+        )
+        _commit_now()
+        self.filepath = filepath
         return
 
     def forget(self) -> None:
@@ -338,8 +353,19 @@ class ReaderFile:
             "DELETE FROM reader_files WHERE filepath = ?;",
             (self.filepath,)
         )
-        commit()
+        _commit_now()
         return
+
+
+def _commit_now() -> None:
+    try:
+        commit()
+    except DatabaseError:
+        # Otherwise it's still committed later on, while
+        # we'll act like it didn't happen
+        get_db().connection.rollback()
+        raise
+    return
 
 
 def _inode(s: stat_result) -> str:
@@ -814,21 +840,27 @@ def _move_published(entry: ReaderFile, target: str) -> bool:
         return False
 
     rename(old_path, target)
-    if entry.sidecar_hash is not None and isfile(old_sidecar):
-        # Also when it's changed, as it belongs to the file
-        rename(old_sidecar, new_sidecar)
+    try:
+        if entry.sidecar_hash is not None and isfile(old_sidecar):
+            # Also when it's changed, as it belongs to the file
+            rename(old_sidecar, new_sidecar)
+        entry.move(target)
+    except BaseException:
+        # Otherwise we wouldn't recognise our own file anymore
+        rename(target, old_path)
+        if lexists(new_sidecar) and not lexists(old_sidecar):
+            rename(new_sidecar, old_sidecar)
+        raise
 
-    entry.forget()
-    entry.filepath = target
-    entry.save()
     _remove_if_empty(dirname(old_path), entry.reader_folder)
     return True
 
 
-def _write_sidecar(
+def _plan_sidecar(
     target: str, content: bytes, entry: Union[ReaderFile, None]
 ) -> Tuple[Union[str, None], bool]:
-    """Write the metadata file next to a published file.
+    """Determine whether the metadata file next to a published file should be
+    written.
 
     Args:
         target (str): The path to the published file.
@@ -836,8 +868,8 @@ def _write_sidecar(
         entry (Union[ReaderFile, None]): The manifest entry, if there is one.
 
     Returns:
-        Tuple[Union[str, None], bool]: The hash of what we last wrote, and
-            whether anything was written now.
+        Tuple[Union[str, None], bool]: The hash of what we last wrote once it's
+            done, and whether it should be written now.
     """
     sidecar = _sidecar_path(target)
     last_hash = entry.sidecar_hash if entry else None
@@ -854,10 +886,6 @@ def _write_sidecar(
         if new_hash == last_hash:
             return last_hash, False
 
-    try:
-        write_file(sidecar, content, mode=0o644, overwrite=lexists(sidecar))
-    except FileExistsError:
-        return last_hash, False
     return new_hash, True
 
 
@@ -950,59 +978,81 @@ def _publish_file(
                 except OSError:
                     pass
 
-        # Metadata file before the file itself, so that the reader application
-        # never sees the file without it
         sidecar_hash = entry.sidecar_hash if entry else None
-        sidecar_written = False
+        write_sidecar = False
         if sidecar_content is not None:
-            sidecar_hash, sidecar_written = _write_sidecar(
+            sidecar_hash, write_sidecar = _plan_sidecar(
                 target, sidecar_content, entry
             )
-            changed = changed or sidecar_written
 
-        if temp_file is not None:
-            try:
+        if entry is not None and temp_file is None:
+            new_entry = replace(
+                entry, source_path=plan.source, sidecar_hash=sidecar_hash
+            )
+            if entry.linked_inode is not None:
+                new_entry.source_size = source_stat.st_size
+                new_entry.source_mtime = source_stat.st_mtime_ns
+
+        else:
+            target_stat = stat(temp_file or target)
+            new_entry = ReaderFile(
+                filepath=target,
+                reader_folder=reader_folder,
+                volume_comicvine_id=volume_comicvine_id,
+                issue_comicvine_id=plan.issues[0].comicvine_id,
+                source_path=plan.source,
+                source_size=source_stat.st_size,
+                source_mtime=source_stat.st_mtime_ns,
+                size=target_stat.st_size,
+                mtime=target_stat.st_mtime_ns,
+                linked_inode=linked_inode,
+                sidecar_hash=sidecar_hash
+            )
+
+        # First remember what we're about to put there. If we'd do that
+        # afterwards and it fails, we wouldn't recognise our own files anymore.
+        new_entry.save()
+        sidecar_written = False
+        try:
+            # Metadata file before the file itself, so that the reader
+            # application never sees the file without it
+            if write_sidecar and sidecar_content is not None:
+                sidecar = _sidecar_path(target)
+                write_file(
+                    sidecar, sidecar_content,
+                    mode=0o644, overwrite=lexists(sidecar)
+                )
+                sidecar_written = changed = True
+
+            if temp_file is not None:
                 if exists_now:
                     commit_replace(temp_file, target)
                 else:
                     commit_new(temp_file, target)
-            except FileExistsError:
+                changed = True
+
+        except BaseException as e:
+            if entry is None:
+                if sidecar_written:
+                    remove_quietly(_sidecar_path(target))
+                new_entry.forget()
+            else:
+                if not sidecar_written:
+                    new_entry.sidecar_hash = entry.sidecar_hash
+                replace(entry, sidecar_hash=new_entry.sidecar_hash).save()
+
+            if isinstance(e, FileExistsError):
                 LOGGER.warning(
                     'Not publishing file, because the name just got in use: %s',
                     target
                 )
-                if sidecar_written and entry is None:
-                    remove_quietly(_sidecar_path(target))
                 return False
-            changed = True
+            raise
 
     finally:
         if temp_file is not None:
             remove_quietly(temp_file)
 
-    if entry is not None and not needs_file:
-        entry.source_path = plan.source
-        entry.sidecar_hash = sidecar_hash
-        if entry.linked_inode is not None:
-            entry.source_size = source_stat.st_size
-            entry.source_mtime = source_stat.st_mtime_ns
-
-    else:
-        target_stat = stat(target)
-        entry = ReaderFile(
-            filepath=target,
-            reader_folder=reader_folder,
-            volume_comicvine_id=volume_comicvine_id,
-            issue_comicvine_id=plan.issues[0].comicvine_id,
-            source_path=plan.source,
-            source_size=source_stat.st_size,
-            source_mtime=source_stat.st_mtime_ns,
-            size=target_stat.st_size,
-            mtime=target_stat.st_mtime_ns,
-            linked_inode=linked_inode,
-            sidecar_hash=sidecar_hash
-        )
-    entry.save()
     return changed
 
 

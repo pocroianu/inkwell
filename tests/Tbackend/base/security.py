@@ -4,7 +4,8 @@ from os import environ
 from unittest import TestCase
 from unittest.mock import patch
 
-from backend.base.security import (LoginRateLimiter, get_client_ip,
+from backend.base.security import (LoginRateLimiter, create_device_token,
+                                   get_client_ip, get_device_id,
                                    get_security_headers, is_origin_allowed,
                                    is_web_url, sanitize_html)
 
@@ -100,20 +101,58 @@ class HeaderTests(TestCase):
 
 class RateLimiterTests(TestCase):
     def test_limit_window_and_clear(self):
-        limiter = LoginRateLimiter(max_attempts=3, window=60)
+        limiter = LoginRateLimiter(max_attempts=3, window=60, slowdown=20)
         with patch('backend.base.security.monotonic') as now:
             now.return_value = 1000.0
             for _ in range(3):
                 self.assertEqual(limiter.register_attempt('192.0.2.1'), 0)
-            self.assertEqual(limiter.register_attempt('192.0.2.1'), 60)
+            self.assertEqual(limiter.register_attempt('192.0.2.1'), 20)
             self.assertEqual(limiter.register_attempt('192.0.2.2'), 0)
 
-            now.return_value = 1061.0
+            # Slowed down instead of locked out
+            now.return_value = 1020.0
+            self.assertEqual(limiter.register_attempt('192.0.2.1'), 0)
+            self.assertEqual(limiter.register_attempt('192.0.2.1'), 20)
+
+            now.return_value = 1081.0
             self.assertEqual(limiter.register_attempt('192.0.2.1'), 0)
 
             limiter.clear('192.0.2.1')
             for _ in range(3):
                 self.assertEqual(limiter.register_attempt('192.0.2.1'), 0)
+
+    def test_same_address(self):
+        "Everyone can have the same address, for example behind a proxy"
+        limiter = LoginRateLimiter(max_attempts=3)
+        for _ in range(10):
+            limiter.register_attempt('192.0.2.1', 'admin')
+            limiter.register_attempt('192.0.2.1', 'owner', 'other device')
+        self.assertGreater(limiter.register_attempt('192.0.2.1', 'admin'), 0)
+        self.assertEqual(limiter.register_attempt('192.0.2.1', 'owner'), 0)
+        self.assertEqual(
+            limiter.register_attempt('192.0.2.1', 'admin', 'device'), 0
+        )
+
+    def test_brute_force_from_many_addresses(self):
+        limiter = LoginRateLimiter()
+        with patch('backend.base.security.monotonic') as now:
+            allowed = 0
+            for second in range(300):
+                now.return_value = 1000.0 + second
+                allowed += sum(
+                    not limiter.register_attempt(f'192.0.2.{i}', f'{second}')
+                    for i in range(20)
+                )
+            self.assertLessEqual(allowed, 400)
+            # Never locked out for long
+            self.assertLessEqual(limiter.register_attempt('198.51.100.1'), 1)
+
+    def test_device_token(self):
+        token = create_device_token('hash')
+        self.assertEqual(get_device_id(token, 'hash'), token.split('.')[0])
+        for wrong in (None, '', '.', 'é.é', token[:-1], 'a' + token):
+            self.assertIsNone(get_device_id(wrong, 'hash'))
+        self.assertIsNone(get_device_id(token, 'other hash'))
 
     def test_memory_is_bounded(self):
         limiter = LoginRateLimiter(max_clients=10)

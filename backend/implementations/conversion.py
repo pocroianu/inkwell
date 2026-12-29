@@ -5,13 +5,15 @@ Handling of converting files to a different format.
 """
 
 from itertools import chain
-from typing import Dict, Iterator, List, Union
+from typing import Dict, List, Union
 
 from backend.base.helpers import PortablePool, filtered_iter
 from backend.implementations.converters import (ConvertersManager,
                                                 ProposedConversion)
 from backend.implementations.file_matching import scan_files
 from backend.implementations.file_processing import mass_process_files
+from backend.implementations.seeding import (register_own_files,
+                                             skip_protected_files)
 from backend.implementations.volumes import Volume
 from backend.internals.db import commit
 from backend.internals.db_models import FilesDB
@@ -22,7 +24,7 @@ def _get_convertable_files(
     volume_id: int,
     issue_id: Union[int, None] = None,
     filepath_filter: List[str] = []
-) -> Iterator[ProposedConversion]:
+) -> List[ProposedConversion]:
     """Get the files of a volume or issue that can be converted to a format that
     is more desired according to the format preference and extraction settings.
 
@@ -34,26 +36,30 @@ def _get_convertable_files(
             this list.
             Defaults to [].
 
-    Yields:
-        Iterator[ProposedConversion]: The proposed conversions of files to
-            another format.
+    Returns:
+        List[ProposedConversion]: The proposed conversions of files to another
+            format.
     """
     if issue_id:
         file_list = Volume(volume_id).get_issue(issue_id).get_files()
     else:
         file_list = Volume(volume_id).get_all_files()
 
-    for file in sorted(filtered_iter(
-        (f["filepath"] for f in file_list),
-        set(filepath_filter)
-    )):
-        conversion_proposal = ConvertersManager.select_converter(file)
-        if conversion_proposal is None:
-            continue
-
-        yield conversion_proposal
-
-    return
+    proposals = [
+        proposal
+        for proposal in (
+            ConvertersManager.select_converter(file)
+            for file in sorted(filtered_iter(
+                (f["filepath"] for f in file_list),
+                set(filepath_filter)
+            ))
+        )
+        if proposal is not None
+    ]
+    protected = skip_protected_files(
+        (p.filepath for p in proposals), 'converting'
+    )
+    return [p for p in proposals if p.filepath not in protected]
 
 
 def preview_mass_convert(
@@ -159,6 +165,9 @@ def mass_convert(
                 _trigger_conversion,
                 planned_conversions
             ))
+
+    originals = {p.filepath for p in planned_conversions}
+    register_own_files(file for file in result if file not in originals)
 
     FilesDB.delete_filepaths((
         f.filepath for f in planned_conversions

@@ -18,9 +18,10 @@ from tempfile import TemporaryDirectory
 from typing import (TYPE_CHECKING, Collection, Dict, List, Sequence, Set,
                     Tuple, Union)
 from zipfile import BadZipFile, ZipFile
+from zlib import error as zlib_error
 
-from backend.base.archives import (ArchiveError, list_archive_files,
-                                   open_from_archive)
+from backend.base.archives import (ArchiveError, is_archive_tool_installed,
+                                   list_archive_files, open_from_archive)
 from backend.base.atomic import (TEMP_PREFIX, commit_new, commit_replace,
                                  copy_to_temp, has_free_space,
                                  link_or_copy_to_temp, remove_quietly,
@@ -29,7 +30,8 @@ from backend.base.custom_exceptions import IssueNotFound
 from backend.base.definitions import FileConstants, SpecialVersion
 from backend.base.file_extraction import (cover_regex, extract_filename_data,
                                           refine_special_version)
-from backend.base.files import (create_folder, extensionless_filepath,
+from backend.base.files import (create_folder, delete_empty_parent_folders,
+                                extensionless_filepath,
                                 folder_is_inside_folder, get_archive_mimetype,
                                 list_files, recognize_extension)
 from backend.base.helpers import (extract_year_from_date, force_range,
@@ -38,6 +40,8 @@ from backend.base.logging import LOGGER
 from backend.implementations.file_matching import scan_files
 from backend.implementations.matching import folder_extraction_filter
 from backend.implementations.naming import generate_issue_name
+from backend.implementations.seeding import (get_protected_files,
+                                             register_own_files)
 from backend.implementations.volumes import Volume
 from backend.internals.db import commit, get_db
 from backend.internals.db_models import FilesDB
@@ -744,6 +748,46 @@ def _detect_extension(extension: str, content_file: str) -> str:
     return '.' + detected
 
 
+def _is_intact_comic(content_file: str, extension: str) -> Union[bool, None]:
+    """Check the content of a file before it replaces another one.
+
+    Args:
+        content_file (str): The file. Its name is not used.
+        extension (str): The extension that it's supposed to have, with
+            dot-prefix.
+
+    Returns:
+        Union[bool, None]: Whether it's an intact comic with pages, or `None` if
+            we can't check that for this type of file.
+    """
+    archive_type = get_archive_mimetype(content_file)
+    if archive_type is None:
+        if extension.lower().lstrip('.') in ('cbz', 'zip', 'cbr', 'rar'):
+            return False
+        if extension.lower() == '.pdf':
+            with open(content_file, 'rb') as f:
+                return b'%PDF-' in f.read(1024)
+        return None
+
+    if archive_type == 'rar' and not is_archive_tool_installed():
+        return None
+
+    try:
+        if archive_type == 'zip':
+            with ZipFile(content_file, 'r') as zip:
+                if zip.testzip() is not None:
+                    return False
+
+        return any(
+            _is_image(name) and not _is_junk(name)
+            for name in list_archive(content_file) or ()
+        )
+
+    except (BadZipFile, OSError, RuntimeError, ValueError,
+            NotImplementedError, EOFError, zlib_error):
+        return False
+
+
 def _issues_of_file(filepath: str) -> Set[int]:
     return {
         row[0] for row in get_db().execute("""
@@ -789,8 +833,9 @@ def _place_units(
     protect_source: bool
 ) -> Dict[str, Tuple[IssueData, ...]]:
     """Put the selected comics in the volume folder. First everything is copied
-    to hidden files, and only when that succeeded they get their final name. So
-    on a failure, nothing is left behind.
+    to hidden files, and only when that succeeded they get their final name. If
+    even that fails, everything is put back. So on a failure, nothing is left
+    behind and nothing is lost.
 
     Args:
         selection (Sequence[SelectedUnit]): What to import.
@@ -804,7 +849,8 @@ def _place_units(
             independent of the library, so no hardlinks.
 
     Raises:
-        ImportFailure: Not enough space, or copying failed.
+        ImportFailure: Not enough space, copying failed, or a file would replace
+            a good one while it isn't a readable comic.
 
     Returns:
         Dict[str, Tuple[IssueData, ...]]: The resulting files, mapped to the
@@ -845,6 +891,8 @@ def _place_units(
     take_file = copy_to_temp if protect_source else link_or_copy_to_temp
     planned: List[Tuple[str, str, bool, Tuple[IssueData, ...]]] = []
     planned_targets: Set[str] = set()
+    placed: List[str] = []
+    replaced: Dict[str, str] = {}
 
     try:
         for selected in selection:
@@ -890,10 +938,21 @@ def _place_units(
                 if target not in planned_targets:
                     if not exists(target):
                         break
-                    if issue_ids and _issues_of_file(target) == issue_ids:
+                    if (
+                        issue_ids and _issues_of_file(target) == issue_ids
+                        and not get_protected_files((target,))
+                    ):
                         # File is for exactly the same issue(s)
-                        replaces = True
-                        break
+                        is_intact = _is_intact_comic(temp_file, extension)
+                        if is_intact is False:
+                            raise ImportFailure(
+                                'File is not a readable comic, so not '
+                                'replacing the current file with it: '
+                                + basename(unit.name)
+                            )
+                        if is_intact:
+                            replaces = True
+                            break
                 target = f'{body} ({index}){extension}'
                 index += 1
 
@@ -905,12 +964,25 @@ def _place_units(
             create_folder(dirname(target))
             if replaces:
                 LOGGER.info('Replacing file of the same issue: %s', target)
+                replaced[target] = link_or_copy_to_temp(target, dirname(target))
                 commit_replace(temp_file, target)
             else:
                 commit_new(temp_file, target)
+                placed.append(target)
             result[target] = issues
 
-    except OSError as e:
+    except BaseException as e:
+        for target in placed:
+            remove_quietly(target)
+            delete_empty_parent_folders(dirname(target), volume_folder)
+        for target, backup in replaced.items():
+            try:
+                commit_replace(backup, target)
+            except OSError:
+                LOGGER.exception('Failed to put back %s: ', target)
+
+        if not isinstance(e, OSError):
+            raise
         raise ImportFailure(
             f'Could not copy the download to the library: {e.strerror or e}'
         ) from e
@@ -919,6 +991,8 @@ def _place_units(
         # Files that got their final name are not affected
         for temp_file, *_ in planned:
             remove_quietly(temp_file)
+        for backup in replaced.values():
+            remove_quietly(backup)
 
     return result
 
@@ -1022,6 +1096,7 @@ def import_files(
             selection, volume_data, single_name, protect_source
         )
 
+    register_own_files(files)
     scan_files(
         volume_id,
         filepath_filter=list(files),

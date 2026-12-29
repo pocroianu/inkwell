@@ -335,6 +335,51 @@ class torrent_packs(DownloadTestCase):
         self.assert_failed(volume_id, source)
 
 
+    def test_failure_halfway_restores_everything(self):
+        volume_id = self.add_volume('Invincible', 2003, [1, 2, 3])
+        PostProcessorExternalCopySeeding(self.make_download(
+            self.make_folder_pack({
+                'Invincible 001 (2003).cbz': comic(filler='good'),
+                'Other 001.cbz': None
+            }, 'First'),
+            volume_id
+        )).seeding()
+        folder = join(self.root, 'Volume Invincible')
+        name, = self.library(volume_id)
+
+        def contents():
+            result = {}
+            for file in self.tree(self.root):
+                with open(join(self.root, file), 'rb') as f:
+                    result[file] = f.read()
+            return result
+
+        before = contents()
+        source = self.make_folder_pack({
+            f'Invincible {n:03} (2003).cbz': comic(11) for n in (1, 2, 3)
+        }, 'Second')
+
+        from backend.base.atomic import commit_new
+        placed = []
+
+        def fail_on_last(temp_file, target):
+            if placed:
+                raise FileExistsError(target)
+            commit_new(temp_file, target)
+            placed.append(target)
+
+        with patch(
+            'backend.implementations.pack_import.commit_new', fail_on_last
+        ):
+            PostProcessorExternalCopySeeding(self.make_download(
+                source, volume_id, covered_issues=(1.0, 3.0), forced=True
+            )).seeding()
+        self.assertEqual(len(placed), 1)
+        self.assertEqual(self.history()[-1], 0)
+        self.assertEqual(contents(), before)
+        self.assertEqual(stat(join(folder, name)).st_nlink, 1)
+
+
 class selecting(DownloadTestCase):
     def test_duplicates_use_format_preference_then_size(self):
         volume_id = self.add_volume('Invincible', 2003, [1, 2])
@@ -392,6 +437,33 @@ class selecting(DownloadTestCase):
             source, volume_id, covered_issues=(1.0, 3.0), forced=True
         )).seeding()
         self.assertEqual(self.downloaded(volume_id), ['1', '2', '3'])
+
+    def test_only_replaced_by_readable_comic(self):
+        volume_id = self.add_volume('Invincible', 2003, [1])
+        issue_id = self.issue_ids(volume_id)['1']
+        damaged = bytearray(comic(filler='x' * 100))
+        damaged[60] ^= 1
+
+        def grab(name, content):
+            PostProcessorExternalCopySeeding(self.make_download(
+                self.write(join(self.dir, 'torrents', name), content),
+                volume_id, issue_id=issue_id
+            )).seeding()
+            return self.history()[-1]
+
+        self.assertEqual(grab('a.cbz', comic(filler='good')), 1)
+        for content in (
+            b'<html>404', comic(0), comic()[:-50], bytes(damaged)
+        ):
+            self.assertEqual(grab('b.cbz', content), 0)
+            target = join(self.root, 'Volume Invincible', 'The Download.cbz')
+            with open(target, 'rb') as f:
+                self.assertEqual(f.read(), comic(filler='good'))
+            self.assertEqual(self.library(volume_id), ['The Download.cbz'])
+
+        self.assertEqual(grab('c.cbz', comic(12)), 1)
+        with open(target, 'rb') as f:
+            self.assertEqual(f.read(), comic(12))
 
     def test_unknown_library_file_is_not_replaced(self):
         volume_id = self.add_volume('Invincible', 2003, [1])

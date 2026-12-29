@@ -2,6 +2,7 @@ import unittest
 from json import dumps, load, loads
 from os import remove, rename, stat
 from os.path import exists, join
+from sqlite3 import OperationalError
 from stat import S_IMODE
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -104,6 +105,56 @@ class publishing(ReaderTestCase):
         # Nothing to do the second time
         self.assertEqual(export_volume(volume_id), (0, 0))
         self.assertEqual(self.fetch.await_count, 1)
+
+    def test_failing_database_leaves_nothing_unknown(self):
+        volume_id = self.invincible(1)
+
+        def fail(after):
+            original, calls = reader_export.commit, []
+
+            def commit():
+                calls.append(1)
+                if len(calls) > after:
+                    raise OperationalError('database is locked')
+                original()
+            return patch.object(reader_export, 'commit', commit)
+
+        def attempt():
+            for after in range(3):
+                with fail(after):
+                    try:
+                        export_volume(volume_id, fetch_metadata=False)
+                    except OperationalError:
+                        pass
+
+            export_volume(volume_id, fetch_metadata=False)
+            # Everything is known, as it can be updated and removed
+            known = [row[0] for row in get_db().execute(
+                "SELECT filepath FROM reader_files;"
+            )]
+            self.assertEqual(
+                known, [join(self.reader, f) for f in self.comics()]
+            )
+            self.assertEqual(len(known), 1)
+            self.assertEqual(len(self.tree(self.reader)), 2)
+
+        attempt()
+        # Different content
+        self.write(
+            join(Volume(volume_id).vd.folder, 'Invincible 001 (2003).cbz'),
+            comic(20)
+        )
+        attempt()
+        with open(join(self.reader, self.comics()[0]), 'rb') as f:
+            self.assertEqual(f.read(), comic(20))
+        # Different name
+        get_db().execute("UPDATE volumes SET title = 'Other';")
+        commit()
+        attempt()
+        self.assertTrue(self.comics()[0].startswith('Other'))
+        self.assertEqual(
+            export_volume(volume_id, fetch_metadata=False), (0, 0)
+        )
 
     def test_disabled(self):
         volume_id = self.invincible()

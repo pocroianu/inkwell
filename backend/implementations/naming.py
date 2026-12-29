@@ -31,6 +31,7 @@ from backend.base.logging import LOGGER
 from backend.implementations.file_processing import mass_process_files
 from backend.implementations.matching import file_importing_filter, match_title
 from backend.implementations.root_folders import RootFolders
+from backend.implementations.seeding import skip_protected_files
 from backend.implementations.volumes import Issue, Volume
 from backend.internals.db_models import FilesDB
 from backend.internals.server import TaskStatusEvent, WebSocket
@@ -719,13 +720,26 @@ def preview_mass_rename(
     if not files and volume_folder == volume_data.folder:
         return {}, None
 
+    # Also check the files that are left out by the
+    # filter, as they'd be affected by a different folder
+    protected = skip_protected_files(
+        (f["filepath"] for f in files if isfile(f["filepath"])), 'renaming'
+    )
     files = sorted(filtered_iter(
         (f["filepath"] for f in files),
         set(filepath_filter or [])
     ))
+    if protected:
+        # The files have to stay in the volume folder, so it has to stay too
+        volume_folder = volume_data.folder
+
     renames = {}
     for file in files:
         if not isfile(file):
+            continue
+
+        if file in protected:
+            renames[file] = file
             continue
 
         LOGGER.debug(f'Renaming: original filename: {file}')

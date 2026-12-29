@@ -8,9 +8,10 @@ from json import dumps
 from typing import List, Union
 
 from backend.base.definitions import FileDate
-from backend.base.files import (set_file_date, set_volume_folder_owner_group,
+from backend.base.files import (list_files, set_file_date, set_volume_folder_owner_group,
                                 set_volume_folder_permissions)
 from backend.implementations.root_folders import RootFolders
+from backend.implementations.seeding import skip_protected_files
 from backend.internals.db import get_db
 from backend.internals.settings import Settings
 
@@ -66,8 +67,13 @@ def mass_set_file_date(
         }
     )
 
-    for filepath, date in cursor:
-        set_file_date(filepath, date)
+    dates = cursor.fetchall()
+    protected = skip_protected_files(
+        (filepath for filepath, _ in dates), 'setting the date'
+    )
+    for filepath, date in dates:
+        if filepath not in protected:
+            set_file_date(filepath, date)
 
     return
 
@@ -94,7 +100,10 @@ def mass_set_permissions(volume_id: int) -> None:
     set_volume_folder_permissions(
         volume_folder,
         RootFolders()[root_folder_id],
-        permissions
+        permissions,
+        skip_protected_files(
+            list_files(volume_folder), 'setting the permissions'
+        )
     )
 
     return
@@ -120,7 +129,8 @@ def mass_set_ownership(volume_id: int) -> None:
     set_volume_folder_owner_group(
         volume_folder,
         RootFolders()[root_folder_id],
-        group
+        group,
+        skip_protected_files(list_files(volume_folder), 'setting the group')
     )
 
     return

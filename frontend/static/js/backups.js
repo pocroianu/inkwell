@@ -106,31 +106,57 @@ function openDatabaseUpload() {
 	showWindow("upload-window")
 }
 
+async function uploadDatabase(apiKey, file) {
+	// In chunks, because the size of a request is limited
+	const response = await sendAPI('POST', '/system/database/uploads', apiKey)
+	const upload = (await response.json()).result
+
+	for (let offset = 0; offset < file.size; offset += upload.chunk_size) {
+		const progress = Math.floor(offset / file.size * 100)
+		backupEls.uploadDb.submit.innerText = `Uploading ${progress}%`
+		await sendAPI(
+			'PUT', `/system/database/uploads/${upload.id}`, apiKey,
+			{offset: offset},
+			file.slice(offset, offset + upload.chunk_size)
+		)
+	}
+
+	backupEls.uploadDb.submit.innerText = "Importing..."
+	await sendAPI('POST', '/system/database', apiKey, {}, {
+		upload_id: upload.id,
+		copy_hosting_settings: backupEls.uploadDb.keepHostingSettings.checked
+	})
+}
+
 function submitDatabaseUpload(apiKey) {
-	if (!backupEls.uploadDb.file.files)
+	if (!backupEls.uploadDb.file.files.length)
 		return
 
-	const formData = new FormData()
-	formData.append('file', backupEls.uploadDb.file.files[0])
-	formData.append('copy_hosting_settings', backupEls.uploadDb.keepHostingSettings.checked)
-
 	hide([backupEls.uploadDb.error])
-	backupEls.uploadDb.submit.innerText = "Importing..."
-	sendAPI('POST', '/system/database', apiKey, {}, formData)
+	uploadDatabase(apiKey, backupEls.uploadDb.file.files[0])
 	.then(() => setTimeout(
 		() => window.location.reload(),
 		1000
 	))
 	.catch(e => {
+		backupEls.uploadDb.submit.innerText = "Import"
+		const showError = message => {
+			backupEls.uploadDb.error.innerText = message
+			hide([], [backupEls.uploadDb.error])
+		}
+		if (!(e instanceof Response)) {
+			showError("*Uploading failed")
+			return
+		}
 		e.json().then(json => {
 			if (json.error === "InvalidDatabaseFile") {
 				backupEls.uploadDb.file.value = ''
-				backupEls.uploadDb.submit.innerText = "Import"
-				backupEls.uploadDb.error.innerText = invalidDbReasonMap[json.result.reason] || json.result.reason
-				hide([], [backupEls.uploadDb.error])
+				showError(invalidDbReasonMap[json.result.reason] || json.result.reason)
 			}
+			else if (json.error === "RequestTooLarge")
+				showError("*File is too large")
 			else
-				console.log(e)
+				showError("*Uploading failed")
 		})
 	})
 }

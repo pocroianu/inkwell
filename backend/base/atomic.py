@@ -5,9 +5,11 @@ Writing files such that a half-written file is never visible under its final
 name, and such that an existing file is never replaced by accident.
 """
 
+from errno import ENOSPC
 from os import chmod, link, makedirs, remove, replace, stat
 from os.path import dirname, exists, islink, join, lexists, realpath
-from shutil import copyfileobj, copystat, disk_usage
+from shutil import chown, copyfileobj, copystat, disk_usage
+from stat import S_IMODE
 from typing import IO, Union
 from uuid import uuid4
 
@@ -184,6 +186,85 @@ def commit_replace(temp_file: str, target: str) -> None:
     return
 
 
+def commit_indexed(temp_file: str, target: str, extension: str) -> str:
+    """Give a hidden file its final name, but never replace an existing file.
+    If the name is in use, then a number is added to it.
+
+    Args:
+        temp_file (str): The hidden file. Is gone afterwards.
+        target (str): The desired final path, in the same folder.
+        extension (str): The extension that the target ends with, before which
+            the number is added.
+
+    Returns:
+        str: The final path that was used.
+    """
+    result, index = target, 1
+    while True:
+        try:
+            commit_new(temp_file, result)
+            return result
+        except FileExistsError:
+            result = f'{target[:len(target) - len(extension)]} ({index}){extension}'
+            index += 1
+
+
+def copy_ownership(source: str, target: str) -> None:
+    """Give a file the same owner and group as another one, if we're allowed to.
+
+    Args:
+        source (str): The file to get the owner and group from.
+        target (str): The file to change.
+    """
+    try:
+        source_stat = stat(source)
+        chown(target, source_stat.st_uid, source_stat.st_gid)
+    except (AttributeError, OSError):
+        # Not supported on Windows
+        pass
+    return
+
+
+def is_hardlinked(filepath: str) -> bool:
+    """Whether the content of the file is also available under another name, like
+    in the folder of a torrent.
+
+    Args:
+        filepath (str): The file.
+
+    Returns:
+        bool: Whether that is the case.
+    """
+    return stat(filepath).st_nlink > 1
+
+
+def detach_file(filepath: str) -> None:
+    """Make sure that a file can be changed without changing any hardlinks to
+    it, by replacing it with a copy if there are any.
+
+    Args:
+        filepath (str): The file.
+
+    Raises:
+        OSError: Copying failed. The file is unchanged.
+    """
+    if not is_hardlinked(filepath):
+        return
+
+    folder = dirname(filepath)
+    if not has_free_space(folder, stat(filepath).st_size):
+        raise OSError(ENOSPC, 'Not enough free space to copy hardlinked file')
+
+    temp_file = copy_to_temp(filepath, folder)
+    try:
+        copy_ownership(filepath, temp_file)
+        commit_replace(temp_file, filepath)
+    except BaseException:
+        remove_quietly(temp_file)
+        raise
+    return
+
+
 def write_file(
     target: str,
     content: bytes,
@@ -195,7 +276,8 @@ def write_file(
     Args:
         target (str): The path to the file.
         content (bytes): The content of the file.
-        mode (Union[int, None], optional): The permissions to give the file.
+        mode (Union[int, None], optional): The permissions to give the file. By
+            default, those of the file that is replaced are kept.
             Defaults to None.
         overwrite (bool, optional): Whether an existing file may be replaced.
             Defaults to False.
@@ -204,6 +286,8 @@ def write_file(
         FileExistsError: The file exists and `overwrite` is `False`.
     """
     folder = dirname(target)
+    if mode is None and overwrite and exists(target):
+        mode = S_IMODE(stat(target).st_mode)
     makedirs(folder, exist_ok=True)
 
     temp_file = temp_filepath(folder)

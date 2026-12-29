@@ -2,7 +2,7 @@
 
 from asyncio import run
 from functools import reduce
-from os.path import basename, dirname
+from os.path import basename, dirname, exists, join
 from typing import Dict, List, Set, Union
 
 from backend.base.definitions import ExtendedIssueFileMetadata, FileConstants
@@ -10,9 +10,12 @@ from backend.base.helpers import PortablePool
 from backend.base.logging import LOGGER
 from backend.implementations.comicvine import ComicVine
 from backend.implementations.file_matching import scan_files
+from backend.implementations.file_processing import mass_process_files
 from backend.implementations.metadata_formats import (
     export_issue_metadata, export_volume_cover_file,
     export_volume_metadata_file, get_issue_metadata_contents)
+from backend.implementations.seeding import (register_own_files,
+                                             skip_protected_files)
 from backend.implementations.volumes import Volume
 from backend.internals.settings import Settings
 
@@ -76,6 +79,14 @@ def export_issues_metadata(
             )
         }
 
+    if files_to_issues:
+        protected = skip_protected_files(files_to_issues, 'exporting metadata')
+        files_to_issues = {
+            file: issues
+            for file, issues in files_to_issues.items()
+            if file not in protected
+        }
+
     # Export metadata for each file
     LOGGER.debug(f"Exporting metadata for files: {list(files_to_issues)}")
     if not files_to_issues:
@@ -105,6 +116,8 @@ def export_issues_metadata(
             )
         )
 
+    register_own_files(files_to_issues)
+    mass_process_files(volume_id, filepath_filter=list(files_to_issues))
     return
 
 
@@ -123,11 +136,24 @@ def export_volume_metadata(volume_id: int) -> None:
     volume = Volume(volume_id)
     volume_data = volume.get_data()
     issue_data = volume.get_issues(_skip_files=True)
+    protected = skip_protected_files(
+        filter(exists, (
+            join(volume_data.folder, filename)
+            for filename in ('series.json', 'cover.jpg')
+        )),
+        'exporting metadata'
+    )
 
-    if settings.export_volume_metadata:
+    if (
+        settings.export_volume_metadata
+        and join(volume_data.folder, 'series.json') not in protected
+    ):
         export_volume_metadata_file(volume_data, issue_data)
 
-    if settings.export_volume_cover:
+    if (
+        settings.export_volume_cover
+        and join(volume_data.folder, 'cover.jpg') not in protected
+    ):
         cover = volume.get_cover().getvalue()
         if cover:
             export_volume_cover_file(cover, volume_data.folder)

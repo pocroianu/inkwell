@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 from datetime import datetime
-from os import remove
-from os.path import basename, dirname, exists, join
+from glob import escape, glob
+from os import remove, replace
+from os.path import basename, dirname, exists, getsize, isfile, join
 from re import compile
+from secrets import token_hex
 from sqlite3 import DatabaseError, connect
-from typing import List
+from threading import Lock
+from typing import Any, List
 
 from backend.base.custom_exceptions import (DatabaseFileNotFound,
-                                            InvalidDatabaseFile)
+                                            InvalidDatabaseFile,
+                                            InvalidKeyValue, RequestTooLarge)
 from backend.base.definitions import (Constants, DatabaseBackupEntry,
                                       InvalidDatabaseReason, StartType)
 from backend.base.files import (copy, delete_file_folder, list_files,
@@ -21,6 +25,11 @@ from backend.internals.db_migration import DatabaseMigrationHandler
 from backend.internals.settings import Settings
 
 SQLITE_HEADER = b"SQLite format 3\x00"
+
+UPLOAD_PREFIX = "Inkwell_upload_"
+UPLOAD_EXTENSION = ".part"
+UPLOAD_ID_REGEX = compile(r'[0-9a-f]{32}')
+upload_lock = Lock()
 
 # region Backup
 DB_FILE_REGEX = compile(
@@ -127,6 +136,104 @@ def get_upload_filepath() -> str:
         str: The filepath, in the same folder as the current database.
     """
     return join(dirname(DBConnection.default_file), "Inkwell_upload.db")
+
+
+def _get_partial_upload(upload_id: Any) -> str:
+    """Get the path to the file of an upload in chunks.
+
+    Args:
+        upload_id (Any): The ID of the upload, as given by the client.
+
+    Raises:
+        InvalidKeyValue: There is no such upload.
+
+    Returns:
+        str: The filepath.
+    """
+    if isinstance(upload_id, str) and UPLOAD_ID_REGEX.fullmatch(upload_id):
+        filepath = join(
+            dirname(DBConnection.default_file),
+            f'{UPLOAD_PREFIX}{upload_id}{UPLOAD_EXTENSION}'
+        )
+        if isfile(filepath):
+            return filepath
+    raise InvalidKeyValue('upload_id', upload_id)
+
+
+def remove_db_uploads() -> None:
+    "Remove uploads that were never finished"
+    for file in glob(join(
+        escape(dirname(DBConnection.default_file)),
+        f'{UPLOAD_PREFIX}*{UPLOAD_EXTENSION}'
+    )):
+        delete_file_folder(file)
+    return
+
+
+def start_db_upload() -> str:
+    """Start uploading a database in chunks. It's directly stored next to the
+    current database, because a temporary folder can be too small. There's only
+    one upload at a time, so a previous one is cancelled.
+
+    Returns:
+        str: The ID of the upload.
+    """
+    upload_id = token_hex(16)
+    with upload_lock:
+        remove_db_uploads()
+        with open(join(
+            dirname(DBConnection.default_file),
+            f'{UPLOAD_PREFIX}{upload_id}{UPLOAD_EXTENSION}'
+        ), 'xb'):
+            pass
+    return upload_id
+
+
+def add_to_db_upload(upload_id: str, offset: int, chunk: bytes) -> int:
+    """Add the next chunk to an upload.
+
+    Args:
+        upload_id (str): The ID of the upload.
+        offset (int): The position of the chunk in the file.
+        chunk (bytes): The chunk.
+
+    Raises:
+        InvalidKeyValue: There is no such upload, or it's not the next chunk.
+        RequestTooLarge: The file becomes too large.
+
+    Returns:
+        int: The size of what is uploaded so far.
+    """
+    with upload_lock:
+        filepath = _get_partial_upload(upload_id)
+        if getsize(filepath) != offset:
+            raise InvalidKeyValue('offset', offset)
+
+        if offset + len(chunk) > Constants.MAX_DB_UPLOAD_SIZE:
+            remove(filepath)
+            raise RequestTooLarge()
+
+        with open(filepath, 'ab') as f:
+            f.write(chunk)
+        return offset + len(chunk)
+
+
+def finish_db_upload(upload_id: Any) -> str:
+    """Finish an upload.
+
+    Args:
+        upload_id (Any): The ID of the upload.
+
+    Raises:
+        InvalidKeyValue: There is no such upload.
+
+    Returns:
+        str: The path to the database file.
+    """
+    with upload_lock:
+        target = get_upload_filepath()
+        replace(_get_partial_upload(upload_id), target)
+        return target
 
 
 def validate_db_file(db_file: str) -> None:

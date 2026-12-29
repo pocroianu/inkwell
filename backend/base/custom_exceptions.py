@@ -4,7 +4,7 @@
 Definitions of exceptions.
 """
 
-from typing import Any, Union
+from typing import Any, List, Union
 
 from backend.base.definitions import (ApiResponse, BrokenClientReason,
                                       BrokenMetadataSourceReason,
@@ -121,6 +121,18 @@ class TooManyLoginAttempts(KapowarrException):
             'result': {
                 'retry_after': self.retry_after
             }
+        }
+
+
+class TooManySearches(KapowarrException):
+    "The maximum amount of manual searches is already running"
+
+    @property
+    def api_response(self) -> ApiResponse:
+        return {
+            'code': 429,
+            'error': self.__class__.__name__,
+            'result': {}
         }
 
 
@@ -468,6 +480,36 @@ class VolumeAlreadyAdded(KapowarrException):
             "result": {
                 "comicvine_id": self.comicvine_id,
                 "volume_id": self.volume_id
+            }
+        }
+
+
+class FileUsedByTorrent(KapowarrException):
+    """
+    Files are desired to be changed, but they belong to a torrent that should
+    keep seeding, or it's not possible to find out whether they do
+    """
+
+    def __init__(self, filepaths: List[str], reason: str) -> None:
+        """Create the exception.
+
+        Args:
+            filepaths (List[str]): The files.
+            reason (str): The explanation for the user.
+        """
+        self.filepaths = filepaths
+        self.reason = reason
+        LOGGER.warning('Not changing %s: %s', filepaths, reason)
+        return
+
+    @property
+    def api_response(self) -> ApiResponse:
+        return {
+            'code': 409,
+            'error': self.__class__.__name__,
+            'result': {
+                'filepaths': self.filepaths,
+                'message': self.reason
             }
         }
 

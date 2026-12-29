@@ -89,7 +89,9 @@ async function fetchAPI(endpoint, api_key, params={}, json_return=true) {
 
 async function sendAPI(method, endpoint, api_key, params={}, body={}) {
 	const headers = {'X-Api-Key': api_key};
-	if (!(body instanceof FormData)) {
+	if (body instanceof Blob)
+		headers["Content-Type"] = "application/octet-stream"
+	else if (!(body instanceof FormData)) {
 		headers["Content-Type"] = "application/json"
 		body = JSON.stringify(body)
 	}
@@ -103,7 +105,12 @@ async function sendAPI(method, endpoint, api_key, params={}, body={}) {
 		if (!response.ok) return Promise.reject(response);
 		return response
 	})
-	.catch(response => {
+	.catch(async response => {
+		if (response.status === 409) {
+			// Files that can't be changed, with an explanation
+			const json = await response.clone().json();
+			if (json.result.message) alert(json.result.message);
+		};
 		if (response.status === 401) {
 			setLocalStorage({api_key: null})
 			window.location.href = `${url_base}/login?redirect=${window.location.pathname}`;
@@ -309,7 +316,13 @@ function connectToWebSocket(api_key) {
 		upgrade: false,
 		autoConnect: false,
 		closeOnBeforeunload: true,
+		// Without the key, the server refuses the request before anything else
+		transportOptions: {polling: {extraHeaders: {'X-Api-Key': api_key}}},
 		auth: {'api_key': api_key}
+	});
+	socket.on('connect_error', e => {
+		// The key was replaced, so trying again is useless
+		if (e.context?.status === 401) socket.disconnect();
 	});
 	socket.on('connect', () => console.log('Connected to WebSocket'));
 	socket.on('disconnect', () => console.log('Disconnected from WebSocket'));

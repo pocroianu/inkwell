@@ -8,19 +8,23 @@ Also handling startup types and the websocket.
 from __future__ import annotations
 
 import select
+from copy import copy
 from json import dumps, loads
 from multiprocessing import Pipe
 from os import name as os_name, read, set_blocking, urandom, write
-from threading import Thread, Timer
+from threading import BoundedSemaphore, Thread, Timer
 from time import monotonic, sleep
 from typing import (TYPE_CHECKING, Any, Callable, Dict, Iterable, Iterator,
                     List, Mapping, Type, TypeVar, Union)
+from urllib.parse import parse_qs
 
 from flask import Flask, Response, render_template, request
 from flask.json.provider import DefaultJSONProvider
 from flask_socketio import SocketIO
 from socketio import PubSubManager, Server as SocketIOServer
-from waitress.server import create_server
+from waitress.channel import HTTPChannel
+from waitress.parser import HTTPRequestParser
+from waitress.server import TcpWSGIServer, create_server
 from waitress.task import ThreadedTaskDispatcher as TTD
 from werkzeug.middleware.dispatcher import DispatcherMiddleware
 
@@ -43,6 +47,7 @@ from backend.internals.db_backup_import import revert_db_import
 from backend.internals.settings import Settings
 
 if TYPE_CHECKING:
+    from _typeshed.wsgi import StartResponse, WSGIApplication
     from flask.ctx import AppContext
 
     from backend.base.definitions import Download, Task
@@ -77,6 +82,30 @@ class ThreadedTaskDispatcher(TTD):
         return result
 
 
+class RequestParser(HTTPRequestParser):
+    """
+    Waitress stores the complete body of a request before we see any of it. So
+    refuse large bodies of clients that aren't logged in based on the headers.
+    """
+
+    def parse_header(self, header_plus: bytes) -> None:
+        super().parse_header(header_plus)
+        limit = Constants.MAX_UNAUTHENTICATED_REQUEST_SIZE
+        if (
+            (self.chunked or self.content_length > limit)
+            and not Server().is_authenticated(
+                self.headers.get('X_API_KEY'), self.query
+            )
+        ):
+            self.adj = copy(self.adj)
+            self.adj.max_request_body_size = limit + 1
+        return
+
+
+class RequestChannel(HTTPChannel):
+    parser_class = RequestParser
+
+
 # region Server
 class Server(metaclass=Singleton):
     url_base = ''
@@ -86,8 +115,7 @@ class Server(metaclass=Singleton):
         self.app = self._create_app()
         return
 
-    @staticmethod
-    def _create_app() -> Flask:
+    def _create_app(self) -> Flask:
         """Creates a flask app instance that can be used to start a web server.
 
         Returns:
@@ -168,10 +196,13 @@ class Server(metaclass=Singleton):
             cors_allowed_origins=is_origin_allowed,
             cors_credentials=False,
             async_mode='threading',
+            # Waitress doesn't support websockets
+            transports=['polling'],
             client_manager=MPWebSocketQueue(EventPipe(), write_only=False)
         )
         # Needs to run before anything is able to emit an event
         ws.start_listener()
+        app.wsgi_app = self._guard_websocket(app.wsgi_app) # type: ignore
 
         @ws.on('connect')
         def auth_ws(auth_payload: Any) -> bool:
@@ -188,6 +219,91 @@ class Server(metaclass=Singleton):
             return True
 
         return app
+
+    def is_authenticated(
+        self,
+        header: Union[str, None],
+        query_string: str
+    ) -> bool:
+        """Whether a request has a valid API key, for when it's not handled by
+        Flask (yet).
+
+        Args:
+            header (Union[str, None]): The value of the `X-Api-Key` header.
+            query_string (str): The query string of the URL.
+
+        Returns:
+            bool: Whether the API key is valid.
+        """
+        api_key = header or parse_qs(query_string).get('api_key', [None])[0]
+        if not api_key:
+            return False
+        with self.app.app_context():
+            return Settings().is_api_key_valid(api_key)
+
+    def _guard_websocket(self, wsgi_app: WSGIApplication) -> WSGIApplication:
+        """Every client of the websocket keeps a thread of the webserver
+        occupied, waiting for the next event. So only let clients through that
+        are logged in, and not more than there are threads for.
+
+        Args:
+            wsgi_app (WSGIApplication): The app that includes the websocket.
+
+        Returns:
+            WSGIApplication: The app that should be used instead.
+        """
+        poll_slots = BoundedSemaphore(Constants.WS_MAX_CLIENTS)
+
+        def refuse(
+            code: int, error: str,
+            environ: Dict[str, Any], start_response: StartResponse
+        ) -> Iterable[bytes]:
+            return Response(
+                dumps({'error': error, 'result': {}}),
+                status=code,
+                headers=get_security_headers(),
+                mimetype='application/json'
+            )(environ, start_response)
+
+        def guard(
+            environ: Dict[str, Any], start_response: StartResponse
+        ) -> Iterable[bytes]:
+            if (
+                not environ.get('PATH_INFO', '').startswith(
+                    f'{Constants.API_PREFIX}/socket.io'
+                )
+                # Preflight request, which can't have the key
+                or environ['REQUEST_METHOD'] == 'OPTIONS'
+            ):
+                return wsgi_app(environ, start_response)
+
+            query_string = environ.get('QUERY_STRING', '')
+            if not self.is_authenticated(
+                environ.get('HTTP_X_API_KEY'), query_string
+            ):
+                LOGGER.warning(
+                    'Unauthorised request from %s', get_client_ip(environ)
+                )
+                return refuse(401, 'ApiKeyInvalid', environ, start_response)
+
+            if environ['REQUEST_METHOD'] != 'GET':
+                return wsgi_app(environ, start_response)
+
+            if (
+                'sid' not in parse_qs(query_string)
+                and WebSocket().client_count >= Constants.WS_MAX_CLIENTS
+            ) or not poll_slots.acquire(blocking=False):
+                # The client tries again after a few seconds
+                LOGGER.debug('Refusing websocket client: too many clients')
+                return refuse(503, 'TooManyClients', environ, start_response)
+
+            try:
+                # The waiting happens in here, not when iterating the result
+                return wsgi_app(environ, start_response)
+            finally:
+                poll_slots.release()
+
+        return guard
 
     def run(
         self,
@@ -216,13 +332,17 @@ class Server(metaclass=Singleton):
         dispatcher = ThreadedTaskDispatcher()
         dispatcher.set_thread_count(Constants.HOSTING_THREADS)
 
+        TcpWSGIServer.channel_class = RequestChannel
         self.server = create_server(
             self.app,
             _dispatcher=dispatcher,
             host=host,
             port=port,
             threads=Constants.HOSTING_THREADS,
-            max_request_body_size=Constants.MAX_DB_UPLOAD_SIZE,
+            connection_limit=Constants.HOSTING_CONNECTION_LIMIT,
+            asyncore_use_poll=hasattr(select, 'poll'),
+            # Waitress refuses from this size on
+            max_request_body_size=Constants.MAX_REQUEST_SIZE + 1,
             # We only use these headers after checking the IP address
             clear_untrusted_proxy_headers=False,
             ident=None
@@ -489,10 +609,26 @@ class WebSocket(SocketIO, metaclass=Singleton):
         self.client_manager.initialize()
         return
 
+    @property
+    def client_count(self) -> int:
+        "The amount of clients that are connected"
+        return sum(
+            not client.closed
+            for client in list(self.server.eio.sockets.values())
+        )
+
     def disconnect_all(self) -> None:
-        """Disconnect all clients from the default namespace"""
-        for sid, _ in list(self.client_manager.get_participants('/', None)):
-            self.client_manager.disconnect(sid, '/')
+        """Disconnect all clients. They could try to connect again, for which
+        they need a valid API key."""
+        for client in list(self.server.eio.sockets.values()):
+            if client.closed:
+                continue
+            try:
+                # Don't wait until the client received everything, because
+                # there might be nobody there anymore
+                client.close(wait=False)
+            except Exception:
+                LOGGER.debug('Failed to disconnect client: ', exc_info=True)
         return
 
     def emit(self, event: WebSocketEvent) -> None: # type: ignore

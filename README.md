@@ -18,6 +18,10 @@ repository, not to them.
   marks the torrent as public.
 - **Seeding is protected.** With *Keep torrents seeding* (on by default), Inkwell
   only copies from a torrent. It never removes, moves or renames the torrent or its files.
+  That includes files that a torrent client from the settings seeds from inside your library:
+  Inkwell refuses to rename, move, convert, delete or tag those. If a client can't be reached,
+  it goes by the last answer of the client, and refuses files with hardlinks and, when there was
+  no answer yet since the start, everything. Disable or remove a client that is gone for good.
 - **Careful with indexers.** Minimum time between searches, a pause after a rate
   limit, and no retries on releases that your account can't download.
 - **Packs.** From a pack with hundreds of files, only the monitored issues are imported.
