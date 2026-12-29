@@ -13,7 +13,7 @@ from backend.base.security import (ENV_ALLOW_NO_AUTH, ENV_ALLOWED_ORIGINS,
                                    ENV_FRAME_ANCESTORS, ENV_TRUSTED_PROXIES)
 from backend.internals.db import (DBConnection, DBConnectionManager,
                                   set_db_location, setup_db)
-from backend.internals.server import Server
+from backend.internals.server import Server, WebSocket
 from backend.internals.settings import Settings
 
 USERNAME = 'reader'
@@ -57,7 +57,8 @@ class AppTestCase(TestCase):
             self.initial_api_key = Settings().sv.api_key
 
         from frontend.api import login_rate_limiter
-        login_rate_limiter._attempts.clear()
+        login_rate_limiter.reset()
+        self.addCleanup(WebSocket().disconnect_all)
 
         self.client = self.app.test_client()
         return

@@ -13,6 +13,8 @@ from tempfile import TemporaryDirectory
 from typing import Dict, List, Set, Tuple, Union
 
 from backend.base.archives import ArchiveError, extract_archive
+from backend.base.atomic import (commit_indexed, remove_quietly,
+                                 temp_filepath)
 from backend.base.definitions import FileConstants, FileConverter
 from backend.base.file_extraction import extract_filename_data
 from backend.base.files import (archive_contains_issues, create_folder,
@@ -25,6 +27,7 @@ from backend.base.logging import LOGGER
 from backend.implementations.file_matching import scan_files
 from backend.implementations.matching import folder_extraction_filter
 from backend.implementations.naming import mass_rename, same_name_indexing
+from backend.implementations.seeding import register_own_files
 from backend.implementations.volumes import Volume
 from backend.internals.db import commit
 from backend.internals.db_models import FilesDB
@@ -126,6 +129,103 @@ def _extract_archive(file: str, folder: str) -> bool:
         return False
 
     return True
+
+
+def _change_extension(file: str, extension: str) -> List[str]:
+    """Give a file a different extension, without replacing another file.
+
+    Args:
+        file (str): The path to the file.
+        extension (str): The new extension, with dot-prefix.
+
+    Returns:
+        List[str]: The new path to the file.
+    """
+    return [commit_indexed(file, splitext(file)[0] + extension, extension)]
+
+
+def _convert_to_zip(file: str, extension: str) -> List[str]:
+    """Convert an archive to a zip file, without replacing another file.
+
+    Args:
+        file (str): The path to the archive.
+        extension (str): The extension for the zip file, with dot-prefix.
+
+    Returns:
+        List[str]: The path to the zip file, or to the original file if it could
+            not be converted.
+    """
+    volume_id = FilesDB.volume_of_file(file)
+    if not volume_id:
+        # File not matched to volume
+        return [file]
+
+    volume_folder = Volume(volume_id).vd.folder
+    temp_file = temp_filepath(dirname(file))
+    try:
+        with TemporaryDirectory(
+            dir=volume_folder, prefix=".inkwell-"
+        ) as temp_dir:
+            if not _extract_archive(file, temp_dir):
+                return [file]
+            create_zip_archive(temp_dir, temp_file)
+
+        target = commit_indexed(
+            temp_file, splitext(file)[0] + extension, extension
+        )
+
+    finally:
+        remove_quietly(temp_file)
+
+    delete_file_folder(file)
+    return [target]
+
+
+def _convert_to_folder(file: str) -> List[str]:
+    """Extract the issues out of an archive into the volume folder.
+
+    Args:
+        file (str): The path to the archive.
+
+    Returns:
+        List[str]: The paths to the resulting files, or to the original file if
+            it could not be converted.
+    """
+    volume_id = FilesDB.volume_of_file(file)
+    if not volume_id:
+        # File not matched to volume
+        return [file]
+
+    volume_folder = Volume(volume_id).vd.folder
+    with TemporaryDirectory(dir=volume_folder, prefix=".inkwell-") as temp_dir:
+        temp_dir = join(temp_dir, splitext(basename(file))[0])
+        create_folder(temp_dir)
+
+        if not _extract_archive(file, temp_dir):
+            return [file]
+
+        resulting_files = extract_files_from_folder(
+            temp_dir,
+            volume_id
+        )
+
+    if resulting_files:
+        register_own_files(resulting_files)
+        scan_files(volume_id, filepath_filter=resulting_files)
+        resulting_files = mass_rename(
+            volume_id,
+            filepath_filter=resulting_files
+        )
+        commit()
+
+    else:
+        # Nothing matched so keep the archive
+        return [file]
+
+    delete_file_folder(file)
+    delete_empty_parent_folders(dirname(file), volume_folder)
+
+    return resulting_files
 
 
 # region Manager
@@ -321,154 +421,52 @@ class ConvertersManager:
 # region ZIP
 @ConvertersManager.register_converter("zip", "cbz")
 def zip_to_cbz(file: str) -> List[str]:
-    target = splitext(file)[0] + '.cbz'
-    rename_file(
-        file,
-        target
-    )
-    return [target]
+    return _change_extension(file, '.cbz')
 
 
 @ConvertersManager.register_converter("zip", "folder")
 def zip_to_folder(file: str) -> List[str]:
-    volume_id = FilesDB.volume_of_file(file)
-    if not volume_id:
-        # File not matched to volume
-        return [file]
-
-    volume_folder = Volume(volume_id).vd.folder
-    with TemporaryDirectory(dir=volume_folder, prefix=".inkwell-") as temp_dir:
-        temp_dir = join(temp_dir, splitext(basename(file))[0])
-        create_folder(temp_dir)
-
-        if not _extract_archive(file, temp_dir):
-            return [file]
-
-        resulting_files = extract_files_from_folder(
-            temp_dir,
-            volume_id
-        )
-
-    if resulting_files:
-        scan_files(volume_id, filepath_filter=resulting_files)
-        resulting_files = mass_rename(
-            volume_id,
-            filepath_filter=resulting_files
-        )
-        commit()
-
-    else:
-        # Nothing matched so keep the archive
-        return [file]
-
-    delete_file_folder(file)
-    delete_empty_parent_folders(dirname(file), volume_folder)
-
-    return resulting_files
+    return _convert_to_folder(file)
 
 
 # region CBZ
 @ConvertersManager.register_converter("cbz", "zip")
 def cbz_to_zip(file: str) -> List[str]:
-    target = splitext(file)[0] + '.zip'
-    rename_file(
-        file,
-        target
-    )
-    return [target]
+    return _change_extension(file, '.zip')
 
 
 @ConvertersManager.register_converter("cbz", "folder")
 def cbz_to_folder(file: str) -> List[str]:
-    return zip_to_folder(file)
+    return _convert_to_folder(file)
 
 
 # region RAR
 @ConvertersManager.register_converter("rar", "zip")
 def rar_to_zip(file: str) -> List[str]:
-    volume_id = FilesDB.volume_of_file(file)
-    if not volume_id:
-        # File not matched to volume
-        return [file]
-
-    volume_folder = Volume(volume_id).vd.folder
-    with TemporaryDirectory(dir=volume_folder, prefix=".inkwell-") as temp_dir:
-        if not _extract_archive(file, temp_dir):
-            return [file]
-
-        target_file = splitext(file)[0] + '.zip'
-        create_zip_archive(temp_dir, target_file)
-
-    delete_file_folder(file)
-    delete_empty_parent_folders(dirname(file), volume_folder)
-
-    return [target_file]
+    return _convert_to_zip(file, '.zip')
 
 
 @ConvertersManager.register_converter("rar", "cbz")
 def rar_to_cbz(file: str) -> List[str]:
-    zip_file = rar_to_zip(file)[0]
-    if zip_file == file:
-        # File not matched to volume
-        return [file]
-    cbz_file = zip_to_cbz(zip_file)
-    return cbz_file
+    return _convert_to_zip(file, '.cbz')
 
 
 @ConvertersManager.register_converter("rar", "folder")
 def rar_to_folder(file: str) -> List[str]:
-    volume_id = FilesDB.volume_of_file(file)
-    if not volume_id:
-        # File not matched to volume
-        return [file]
-
-    volume_folder = Volume(volume_id).vd.folder
-    with TemporaryDirectory(dir=volume_folder, prefix=".inkwell-") as temp_dir:
-        temp_dir = join(temp_dir, splitext(basename(file))[0])
-        create_folder(temp_dir)
-
-        if not _extract_archive(file, temp_dir):
-            return [file]
-
-        resulting_files = extract_files_from_folder(
-            temp_dir,
-            volume_id
-        )
-
-    if resulting_files:
-        scan_files(volume_id, filepath_filter=resulting_files)
-        resulting_files = mass_rename(
-            volume_id,
-            filepath_filter=resulting_files
-        )
-        commit()
-
-    else:
-        # Nothing matched so keep the archive
-        return [file]
-
-    delete_file_folder(file)
-    delete_empty_parent_folders(dirname(file), volume_folder)
-
-    return resulting_files
+    return _convert_to_folder(file)
 
 
 # region CBR
 @ConvertersManager.register_converter("cbr", "zip")
 def cbr_to_zip(file: str) -> List[str]:
-    return rar_to_zip(file)
+    return _convert_to_zip(file, '.zip')
 
 
 @ConvertersManager.register_converter("cbr", "cbz")
 def cbr_to_cbz(file: str) -> List[str]:
-    zip_file = rar_to_zip(file)[0]
-    if zip_file == file:
-        # File not matched to volume
-        return [file]
-    cbz_file = zip_to_cbz(zip_file)
-    return cbz_file
+    return _convert_to_zip(file, '.cbz')
 
 
 @ConvertersManager.register_converter("cbr", "folder")
 def cbr_to_folder(file: str) -> List[str]:
-    return rar_to_folder(file)
+    return _convert_to_folder(file)

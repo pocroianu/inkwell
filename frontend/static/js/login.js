@@ -50,8 +50,7 @@ function showError(message) {
 
 function handleError(json) {
 	if (json.error === 'TooManyLoginAttempts') {
-		const minutes = Math.ceil(json.result.retry_after / 60);
-		showError(`Too many failed attempts. Try again in ${minutes} minute(s)`);
+		showError(`Too many failed attempts. Try again in ${json.result.retry_after} second(s)`);
 
 	} else if (json.error === 'InvalidKeyValue') {
 		if (json.result.key === 'password')

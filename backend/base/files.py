@@ -8,13 +8,15 @@ import ctypes
 from collections import deque
 from ctypes import wintypes
 from datetime import datetime
-from os import chmod, listdir, makedirs, remove, scandir, utime
+from os import chmod, listdir, makedirs, remove, scandir, stat, utime
 from os.path import (abspath, basename, commonpath, dirname, isdir,
                      isfile, join, relpath, samefile, sep, splitext)
 from shutil import chown, copy2, copytree, move, rmtree
-from typing import Dict, Iterable, List, Sequence, Union
+from stat import S_IMODE
+from typing import Collection, Dict, Iterable, List, Sequence, Union
 from zipfile import ZIP_DEFLATED, ZipFile
 
+from backend.base.atomic import detach_file, is_hardlinked
 from backend.base.definitions import CharConstants, FileConstants, OSType
 from backend.base.helpers import (check_filter, force_prefix,
                                   force_suffix, get_os_type)
@@ -547,6 +549,26 @@ def __set_macos_times(filepath: str, timestamp: float) -> None:
     return
 
 
+def _detach_quietly(filepath: str) -> bool:
+    """Prepare for changing the properties of a file, which would also change
+    those of all hardlinks to it, like the file of a torrent.
+
+    Args:
+        filepath (str): The file.
+
+    Returns:
+        bool: Whether the properties of the file can be changed.
+    """
+    try:
+        detach_file(filepath)
+    except OSError as e:
+        LOGGER.warning(
+            'Not changing the properties of hardlinked file %s: %s', filepath, e
+        )
+        return False
+    return True
+
+
 def set_file_date(filepath: str, file_date: str) -> None:
     """Set the date of a file or folder to the given date.
     - Linux: modification time and access time
@@ -558,6 +580,12 @@ def set_file_date(filepath: str, file_date: str) -> None:
         file_date (str): The date to set, in `YYYY-MM-DD` format.
     """
     timestamp = datetime.strptime(file_date, "%Y-%m-%d").timestamp()
+
+    if isfile(filepath):
+        if int(stat(filepath).st_mtime) == int(timestamp):
+            return
+        if not _detach_quietly(filepath):
+            return
 
     os_type = get_os_type()
     if os_type == OSType.LINUX:
@@ -575,7 +603,8 @@ def set_file_date(filepath: str, file_date: str) -> None:
 def set_volume_folder_permissions(
     volume_folder: str,
     root_folder: str,
-    folder_permissions: str
+    folder_permissions: str,
+    skip_files: Collection[str] = ()
 ) -> None:
     """Set the (chmod) permissions of a volume folder, folders between the root
     folder and the volume folder, its sub-folders and its files. The folders are
@@ -593,6 +622,9 @@ def set_volume_folder_permissions(
         folder_permissions (str): The permissions that should be applied to the
             folders, in string form. E.g.: `'755'`. The same permissions, but
             without the execution bit, are applied to the files.
+
+        skip_files (Collection[str], optional): Files that shouldn't be changed.
+            Defaults to ().
     """
     # We can't set the permissions if we don't own the file as the user. This
     # doesn't happen in Inkwell, as we only change the owner group, but the
@@ -622,7 +654,12 @@ def set_volume_folder_permissions(
     ))
     octal_file_permissions = int(file_permissions, 8)
     for file in list_files(volume_folder):
-        chmod(file, octal_file_permissions)
+        if (
+            file not in skip_files
+            and S_IMODE(stat(file).st_mode) != octal_file_permissions
+            and _detach_quietly(file)
+        ):
+            chmod(file, octal_file_permissions)
 
     return
 
@@ -630,7 +667,8 @@ def set_volume_folder_permissions(
 def set_volume_folder_owner_group(
     volume_folder: str,
     root_folder: str,
-    owner_group: str
+    owner_group: str,
+    skip_files: Collection[str] = ()
 ) -> None:
     """Set the (chown) group owner of a volume folder, folders between the root
     folder and the volume folder, its sub-folders and its files. This function
@@ -645,6 +683,9 @@ def set_volume_folder_owner_group(
         owner_group (str): The group that should be applied to the folders and
             files. The string can be in the form of a group name (e.g. `'media'`)
             or a group number (e.g. `'1000'`).
+
+        skip_files (Collection[str], optional): Files that shouldn't be changed.
+            Defaults to ().
     """
     # We can't change the group ownership if the running user isn't part of the
     # target ownergroup. This doesn't happen in Inkwell, but the user could
@@ -654,21 +695,34 @@ def set_volume_folder_owner_group(
         # Only Linux and MacOS support chown-type ownership
         return
 
+    from grp import getgrnam
+
+    group_id = (
+        int(owner_group)
+        if owner_group.isdecimal() else
+        getgrnam(owner_group).gr_gid
+    )
+
     # Set folders leading up to, and including, the volume folder
     towards_volume_folder = relpath(volume_folder, root_folder).split(sep)
     for i in range(len(towards_volume_folder)):
         chown(
             join(root_folder, *towards_volume_folder[:i + 1]),
-            group=owner_group
+            group=group_id
         )
 
     # Set all sub-folders
     for folder in list_folders(volume_folder):
-        chown(folder, group=owner_group)
+        chown(folder, group=group_id)
 
     # Set all files in the folder
     for file in list_files(volume_folder):
-        chown(file, group=owner_group)
+        if (
+            file not in skip_files
+            and stat(file).st_gid != group_id
+            and _detach_quietly(file)
+        ):
+            chown(file, group=group_id)
 
     return
 
@@ -691,6 +745,10 @@ def copy(
     Returns:
         str: The destination.
     """
+    if isfile(dst) and is_hardlinked(dst) and not samefile(src, dst):
+        # Would otherwise change the content of all of the hardlinks
+        remove(dst)
+
     try:
         return copy2(src, dst, follow_symlinks=follow_symlinks)
 

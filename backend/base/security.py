@@ -9,10 +9,13 @@ from __future__ import annotations
 
 from collections import OrderedDict, deque
 from functools import lru_cache
+from hmac import compare_digest, digest as hmac_digest
 from ipaddress import (IPv4Network, IPv6Address, IPv6Network, ip_address,
                        ip_network)
+from math import ceil
 from os import environ
 from re import compile
+from secrets import token_hex
 from threading import Lock
 from time import monotonic
 from typing import Any, Deque, Dict, List, Mapping, Tuple, Union
@@ -208,60 +211,108 @@ def get_security_headers() -> Dict[str, str]:
 # region Rate Limiting
 class LoginRateLimiter:
     """
-    Limits the amount of failed login attempts per client. The memory usage is
-    bounded by only remembering the most recent clients.
+    Slows down login attempts, per client in combination with the username and
+    for all clients together. Nobody is ever locked out completely, because
+    someone else could cause that when both have the same address, like behind a
+    proxy. A browser that logged in before isn't affected by others at all. The
+    memory usage is bounded by only remembering the most recent clients.
     """
 
     def __init__(
         self,
         max_attempts: int = Constants.LOGIN_MAX_ATTEMPTS,
         window: float = Constants.LOGIN_ATTEMPT_WINDOW,
+        slowdown: float = Constants.LOGIN_SLOWDOWN,
+        global_max_attempts: int = Constants.LOGIN_GLOBAL_MAX_ATTEMPTS,
+        global_slowdown: float = Constants.LOGIN_GLOBAL_SLOWDOWN,
         max_clients: int = 1024
     ) -> None:
         """Setup the rate limiter.
 
         Args:
-            max_attempts (int, optional): The amount of failed attempts that are
-                allowed within the window.
+            max_attempts (int, optional): The amount of failed attempts within
+                the window after which a client is slowed down.
                 Defaults to Constants.LOGIN_MAX_ATTEMPTS.
             window (float, optional): The amount of seconds that an attempt
                 counts for.
                 Defaults to Constants.LOGIN_ATTEMPT_WINDOW.
+            slowdown (float, optional): The amount of seconds between attempts
+                of a client that is slowed down.
+                Defaults to Constants.LOGIN_SLOWDOWN.
+            global_max_attempts (int, optional): Same as `max_attempts`, but for
+                all clients together.
+                Defaults to Constants.LOGIN_GLOBAL_MAX_ATTEMPTS.
+            global_slowdown (float, optional): Same as `slowdown`, but for all
+                clients together.
+                Defaults to Constants.LOGIN_GLOBAL_SLOWDOWN.
             max_clients (int, optional): The amount of clients to remember.
                 Defaults to 1024.
         """
         self.max_attempts = max_attempts
         self.window = window
+        self.slowdown = slowdown
+        self.global_slowdown = global_slowdown
         self.max_clients = max_clients
-        self._attempts: OrderedDict[str, Deque[float]] = OrderedDict()
+        self._attempts: OrderedDict[Tuple[str, str], Deque[float]] = OrderedDict()
+        self._global_attempts: Deque[float] = deque(maxlen=global_max_attempts)
         self._lock = Lock()
         return
 
     @staticmethod
-    def _client_key(address: str) -> str:
+    def _client_key(
+        address: str,
+        username: str,
+        device: Union[str, None]
+    ) -> Tuple[str, str]:
+        if device is not None:
+            return 'device', device
+
         # One IPv6 client generally has a complete /64 network
         try:
             ip = ip_address(address)
         except ValueError:
-            return address
+            return address, username
         if isinstance(ip, IPv6Address):
             if ip.ipv4_mapped:
-                return str(ip.ipv4_mapped)
-            return str(ip_network((ip, 64), strict=False))
-        return str(ip)
+                return str(ip.ipv4_mapped), username
+            return str(ip_network((ip, 64), strict=False)), username
+        return str(ip), username
 
-    def register_attempt(self, address: str) -> int:
+    def _get_wait_time(
+        self,
+        attempts: Deque[float],
+        slowdown: float,
+        now: float
+    ) -> float:
+        while attempts and attempts[0] <= now - self.window:
+            attempts.popleft()
+
+        if len(attempts) < (attempts.maxlen or 0):
+            return 0.0
+        return attempts[-1] + slowdown - now
+
+    def register_attempt(
+        self,
+        address: str,
+        username: str = '',
+        device: Union[str, None] = None
+    ) -> int:
         """Register a login attempt before checking the credentials, such that
         simultaneous attempts are counted too.
 
         Args:
             address (str): The IP address of the client.
+            username (str, optional): The username that is tried.
+                Defaults to ''.
+            device (Union[str, None], optional): The ID of the browser, if it
+                has logged in before.
+                Defaults to None.
 
         Returns:
             int: `0` if the attempt is allowed. Otherwise the amount of seconds
                 until the next attempt is allowed.
         """
-        key = self._client_key(address)
+        key = self._client_key(address, username, device)
         now = monotonic()
         with self._lock:
             attempts = self._attempts.setdefault(
@@ -271,24 +322,95 @@ class LoginRateLimiter:
             if len(self._attempts) > self.max_clients:
                 self._attempts.popitem(last=False)
 
-            while attempts and attempts[0] <= now - self.window:
-                attempts.popleft()
+            wait_time = self._get_wait_time(attempts, self.slowdown, now)
+            if device is None:
+                wait_time = max(wait_time, self._get_wait_time(
+                    self._global_attempts, self.global_slowdown, now
+                ))
+            if wait_time > 0:
+                return ceil(wait_time)
 
-            if len(attempts) >= self.max_attempts:
-                return max(1, round(attempts[0] + self.window - now))
-
+            # Pushes out the oldest one when it's full
             attempts.append(now)
+            if device is None:
+                self._global_attempts.append(now)
             return 0
 
-    def clear(self, address: str) -> None:
+    def clear(
+        self,
+        address: str,
+        username: str = '',
+        device: Union[str, None] = None
+    ) -> None:
         """Forget the attempts of a client because it logged in successfully.
 
         Args:
             address (str): The IP address of the client.
+            username (str, optional): The username that was used.
+                Defaults to ''.
+            device (Union[str, None], optional): The ID of the browser, if it
+                has logged in before.
+                Defaults to None.
         """
         with self._lock:
-            self._attempts.pop(self._client_key(address), None)
+            self._attempts.pop(
+                self._client_key(address, username, device), None
+            )
+            if device is None and self._global_attempts:
+                self._global_attempts.pop()
         return
+
+    def reset(self) -> None:
+        "Forget everything"
+        with self._lock:
+            self._attempts.clear()
+            self._global_attempts.clear()
+        return
+
+
+def _sign_device_id(device: str, password_hash: str) -> str:
+    return hmac_digest(
+        password_hash.encode(),
+        f'device:{device}'.encode(errors='replace'),
+        'sha256'
+    ).hex()
+
+
+def create_device_token(password_hash: str) -> str:
+    """Create the value of the cookie for a browser that logged in. It gives no
+    access, but only makes that failed attempts of others don't slow it down.
+
+    Args:
+        password_hash (str): The hash of the current password. The token becomes
+            invalid when the password changes.
+
+    Returns:
+        str: The token.
+    """
+    device = token_hex(16)
+    return f'{device}.{_sign_device_id(device, password_hash)}'
+
+
+def get_device_id(
+    token: Union[str, None],
+    password_hash: str
+) -> Union[str, None]:
+    """Get the ID of the browser out of a token.
+
+    Args:
+        token (Union[str, None]): The token, as given by the client.
+        password_hash (str): The hash of the current password.
+
+    Returns:
+        Union[str, None]: The ID, or `None` if the token isn't valid.
+    """
+    device, _, signature = (token or '').partition('.')
+    if compare_digest(
+        signature.encode(errors='replace'),
+        _sign_device_id(device, password_hash).encode()
+    ):
+        return device
+    return None
 
 
 # region HTML

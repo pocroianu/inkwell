@@ -365,6 +365,7 @@ function showManualSearch(api_key, issue_id=null) {
 	const table = document.querySelector('#search-result-table');
 	const tbody = table.querySelector('tbody');
 
+	message.innerText = 'Searching...';
 	hide([table], [message]);
 
 	// Show window
@@ -453,6 +454,11 @@ function showManualSearch(api_key, issue_id=null) {
 		});
 
 		hide([message], [table]);
+	})
+	.catch(e => {
+		message.innerText = e.status === 429
+			? 'Too many searches are running. Try again later.'
+			: 'Searching failed';
 	});
 };
 

@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 
 from functools import lru_cache
-from os.path import abspath, dirname, isdir, samefile
+from os.path import abspath, dirname, exists, isdir, samefile
 from shutil import disk_usage
 from sqlite3 import IntegrityError
 from typing import Dict, List, Union, cast
@@ -211,10 +211,12 @@ class RootFolders(metaclass=Singleton):
 
         Raises:
             RootFolderInvalid: The folder is not allowed.
+            FileUsedByTorrent: A file belongs to a torrent.
 
         Returns:
             RootFolder: The rootfolder info.
         """
+        from backend.implementations.seeding import refuse_protected_files
         from backend.implementations.volumes import Volume
 
         new_folder = uppercase_drive_letter(
@@ -233,16 +235,22 @@ class RootFolders(metaclass=Singleton):
             f'to {new_folder}'
         )
 
+        volume_ids: List[int] = first_of_subarrays(get_db().execute(
+            "SELECT id FROM volumes WHERE root_folder = ?;",
+            (root_folder_id,)
+        ))
+        # Check all of them first, to not stop halfway
+        refuse_protected_files([
+            file["filepath"]
+            for volume_id in volume_ids
+            for file in Volume(volume_id).get_all_files()
+            if exists(file["filepath"])
+        ])
+
         new_id = self.add(
             new_folder,
             _folder_to_skip_check=current_folder
         ).id
-
-        cursor = get_db()
-        volume_ids: List[int] = first_of_subarrays(cursor.execute(
-            "SELECT id FROM volumes WHERE root_folder = ?;",
-            (root_folder_id,)
-        ))
 
         for volume_id in volume_ids:
             Volume(volume_id).change_root_folder(new_id)

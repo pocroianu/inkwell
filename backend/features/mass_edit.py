@@ -2,8 +2,9 @@
 
 from typing import Any, Callable, Dict, List, Tuple, TypeVar, Union
 
-from backend.base.custom_exceptions import (CredentialInvalid, InvalidKeyValue,
-                                            KeyNotFound,
+from backend.base.custom_exceptions import (CredentialInvalid,
+                                            FileUsedByTorrent,
+                                            InvalidKeyValue, KeyNotFound,
                                             MetadataSourceNotWorking,
                                             RootFolderNotFound,
                                             VolumeDownloadedFor)
@@ -91,7 +92,7 @@ def mass_editor_delete(
 
         try:
             Volume(volume_id).delete(delete_volume_folder)
-        except VolumeDownloadedFor:
+        except (VolumeDownloadedFor, FileUsedByTorrent):
             continue
 
     return
@@ -124,7 +125,10 @@ def mass_editor_root_folder(
             total_items
         ))
 
-        Volume(volume_id).change_root_folder(root_folder_id)
+        try:
+            Volume(volume_id).change_root_folder(root_folder_id)
+        except FileUsedByTorrent:
+            continue
 
     return
 

@@ -3,11 +3,9 @@
 from datetime import datetime
 from json import JSONDecodeError, dumps, load
 from math import isfinite
-from os import replace, stat
 from os.path import basename, dirname, isdir, isfile, join, splitext
 from re import match, sub
-from shutil import chown, copyfileobj, copystat
-from tempfile import TemporaryDirectory
+from shutil import copyfileobj, copystat
 from typing import Dict, List, Union, cast
 from xml.etree import ElementTree  # nosec B405 # only used to create XML
 from zipfile import ZipFile
@@ -17,16 +15,16 @@ from defusedxml import ElementTree as DefusedElementTree
 
 from backend.base.archives import (ArchiveError, list_archive,
                                    read_from_archive)
+from backend.base.atomic import (commit_replace, copy_ownership, copy_to_temp,
+                                 remove_quietly, temp_filepath, write_file)
 from backend.base.definitions import (SV_TO_SHORT_TERM, Constants,
                                       ExtendedIssueFileMetadata, IssueData,
-                                      IssueFileMetadata, OSType, VolumeData,
+                                      IssueFileMetadata, VolumeData,
                                       VolumeFileMetadata)
 from backend.base.files import (create_folder, extensionless_filepath,
                                 get_archive_mimetype)
-from backend.base.helpers import get_os_type
 from backend.base.logging import LOGGER
 from backend.implementations.comicvine import clean_description
-from backend.implementations.file_processing import mass_process_files
 from backend.internals.db_models import FilesDB
 
 _FIELD_MAPPING = {
@@ -434,9 +432,11 @@ def export_volume_metadata_file(
         issue_data (List[IssueData]): The data of the issues in the volume.
     """
     create_folder(volume_data.folder)
-    filepath = join(volume_data.folder, "series.json")
-    with open(filepath, "wt") as f:
-        f.write(_build_series_json(volume_data, issue_data))
+    write_file(
+        join(volume_data.folder, "series.json"),
+        _build_series_json(volume_data, issue_data).encode(),
+        overwrite=True
+    )
     return
 
 
@@ -448,14 +448,15 @@ def export_volume_cover_file(cover: bytes, volume_folder: str) -> None:
         volume_folder (str): The folder to export the image to.
     """
     create_folder(volume_folder)
-    with open(join(volume_folder, "cover.jpg"), "wb") as f:
-        f.write(cover)
+    write_file(join(volume_folder, "cover.jpg"), cover, overwrite=True)
     return
 
 
 def _export_to_zip(xml: str, filepath: str) -> None:
     """Put the metadata into a ComicInfo.xml file inside the zip. Handles both
-    when the file doesn't contain one yet and when it does.
+    when the file doesn't contain one yet and when it does. The file is replaced
+    instead of changed, because there could be hardlinks to it that shouldn't
+    change, like the file of a torrent.
 
     Args:
         xml (str): The ComicInfo xml.
@@ -467,17 +468,16 @@ def _export_to_zip(xml: str, filepath: str) -> None:
             for existing_file in source_zip.namelist()
         )
 
-    if not has_metadata_file:
-        with ZipFile(filepath, "a") as zip:
-            zip.writestr("ComicInfo.xml", xml)
+    temp_file = temp_filepath(dirname(filepath))
+    try:
+        if not has_metadata_file:
+            temp_file = copy_to_temp(filepath, dirname(filepath))
+            with ZipFile(temp_file, "a") as zip:
+                zip.writestr("ComicInfo.xml", xml)
 
-    else:
-        with TemporaryDirectory(
-            dir=dirname(filepath), prefix='.inkwell-'
-        ) as temp_dir:
-            target_filepath = join(temp_dir, basename(filepath))
+        else:
             with ZipFile(filepath, "r") as source_zip, \
-                ZipFile(target_filepath, "w") as target_zip:
+                ZipFile(temp_file, "x") as target_zip:
 
                 target_zip.comment = source_zip.comment
                 for item in source_zip.infolist():
@@ -492,15 +492,13 @@ def _export_to_zip(xml: str, filepath: str) -> None:
                         copyfileobj(source, target, 2 ** 20)
                 target_zip.writestr("ComicInfo.xml", xml)
 
-            copystat(filepath, target_filepath)
-            if get_os_type() in (OSType.LINUX, OSType.MACOS):
-                st = stat(filepath)
-                try:
-                    chown(target_filepath, st.st_uid, st.st_gid)
-                except OSError:
-                    pass
+        copystat(filepath, temp_file)
+        copy_ownership(filepath, temp_file)
+        commit_replace(temp_file, filepath)
 
-            replace(target_filepath, filepath)
+    except BaseException:
+        remove_quietly(temp_file)
+        raise
     return
 
 
@@ -526,8 +524,7 @@ def export_issue_metadata(
         filepath = join(filepath, "ComicInfo.xml")
 
     if basename(filepath).lower() == "comicinfo.xml":
-        with open(filepath, "wt") as f:
-            f.write(xml)
+        write_file(filepath, xml.encode(), overwrite=True)
 
     elif _is_writable_archive(filepath):
         _export_to_zip(xml, filepath)
@@ -535,9 +532,7 @@ def export_issue_metadata(
     else:
         # Including RAR files, because we can't write to those
         sidecar_filepath = extensionless_filepath(filepath) + ".xml"
-        with open(sidecar_filepath, "wt") as f:
-            f.write(xml)
+        write_file(sidecar_filepath, xml.encode(), overwrite=True)
 
     FilesDB.update_size(filepath)
-    mass_process_files(volume_data.id, filepath_filter=[filepath])
     return

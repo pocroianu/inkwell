@@ -30,6 +30,8 @@ from backend.implementations.metadata_formats import (
     get_issue_metadata_contents, get_volume_metadata_contents)
 from backend.implementations.naming import mass_rename
 from backend.implementations.root_folders import RootFolders
+from backend.implementations.seeding import (refuse_protected_files,
+                                             skip_protected_files)
 from backend.implementations.volumes import Library
 from backend.internals.db import commit
 from backend.internals.db_models import FilesDB
@@ -404,6 +406,7 @@ def import_library(
 
     Raises:
         InvalidKeyValue: A file is not inside a root folder.
+        FileUsedByTorrent: A file should be renamed but belongs to a torrent.
         CredentialInvalid: The API key of the metadata source is invalid.
         MetadataSourceNotWorking: Something went wrong contacting the
             metadata source.
@@ -425,6 +428,13 @@ def import_library(
             ):
                 # Files get moved, so only allow files in the library
                 raise InvalidKeyValue('filepath', file)
+
+    if rename_files:
+        refuse_protected_files(
+            file
+            for files in cvid_to_filepath.values()
+            for file in files
+        )
 
     for cv_id, files in cvid_to_filepath.items():
         # Find root folder that media is in
@@ -499,6 +509,12 @@ def import_library(
             else:
                 file_changes = change_basefolder(files, lcf, vf)
 
+            for file in skip_protected_files(
+                (old for old, new in file_changes.items() if old != new),
+                'importing'
+            ):
+                del file_changes[file]
+
             for old, new in file_changes.items():
                 if old != new:
                     rename_file(old, new)
@@ -507,6 +523,8 @@ def import_library(
                     )
 
             files = list(file_changes.values())
+            if not files:
+                continue
 
         scan_files(volume_id, filepath_filter=files)
 

@@ -79,6 +79,7 @@ def _main(
     from backend.implementations.indexer_client_manager import IndexerClients
     from backend.implementations.query_builder_manager import QueryBuilders
     from backend.internals.db import set_db_location, setup_db
+    from backend.internals.db_backup_import import remove_db_uploads
     from backend.internals.server import Server, StartTypeHandlers
     from backend.internals.settings import Settings
     from backend.internals.status import StatusHandlers
@@ -102,6 +103,7 @@ def _main(
     with SERVER.app.app_context():
         StartTypeHandlers.start_timer(start_type)
         setup_db()
+        remove_db_uploads()
         StatusHandlers().load_from_db()
 
         s = Settings()

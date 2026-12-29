@@ -5,29 +5,33 @@ from datetime import datetime
 from io import BytesIO
 from os.path import basename, dirname, splitext
 from tempfile import mkdtemp
+from threading import BoundedSemaphore
 from typing import Any, Dict, List, Tuple, Union
 
-from flask import Blueprint, after_this_request, request, send_file
+from flask import (Blueprint, after_this_request, make_response, request,
+                   send_file)
 
 from backend.base.custom_exceptions import (ApiKeyInvalid, InvalidDatabaseFile,
                                             InvalidKeyValue, KeyNotFound,
                                             PasswordInvalid, SetupAlreadyDone,
                                             SetupRequired,
-                                            TooManyLoginAttempts)
+                                            TooManyLoginAttempts,
+                                            TooManySearches)
 from backend.base.definitions import (BlocklistReason, BlocklistReasonID,
                                       Constants, CredentialData,
                                       CredentialSource, DownloadService,
                                       DownloadType, FileMatch,
                                       IndexerClientField,
                                       InvalidDatabaseReason, LibraryFilter,
-                                      LibrarySorting, MonitorScheme,
+                                      LibrarySorting,
+                                      MatchedSearchResultData, MonitorScheme,
                                       SpecialVersion, StartType, StatusType,
                                       VolumeData)
 from backend.base.files import delete_file_folder
 from backend.base.helpers import return_api
 from backend.base.logging import LOGGER, get_log_file_contents
-from backend.base.security import (LoginRateLimiter, get_client_ip,
-                                   sanitize_html)
+from backend.base.security import (LoginRateLimiter, create_device_token,
+                                   get_client_ip, get_device_id, sanitize_html)
 from backend.features.download_queue import (DownloadHandler,
                                              delete_download_history,
                                              get_download_history)
@@ -56,12 +60,15 @@ from backend.implementations.remote_mapping import RemoteMappings
 from backend.implementations.root_folders import RootFolders
 from backend.implementations.volumes import Library, delete_issue_file
 from backend.internals.db import DBConnection
-from backend.internals.db_backup_import import (create_database_copy,
-                                                get_backup, get_backups,
+from backend.internals.db_backup_import import (add_to_db_upload,
+                                                create_database_copy,
+                                                finish_db_upload, get_backup,
+                                                get_backups,
                                                 get_upload_filepath, import_db,
-                                                import_db_backup)
+                                                import_db_backup,
+                                                start_db_upload)
 from backend.internals.db_models import FilesDB
-from backend.internals.server import Server, StartTypeHandlers
+from backend.internals.server import Server, StartTypeHandlers, WebSocket
 from backend.internals.settings import Settings, get_about_data
 from backend.internals.status import StatusHandlers
 
@@ -173,40 +180,44 @@ def extract_key(request, key: str, check_existence: bool = True) -> Any:
 
 # region Authentication
 login_rate_limiter = LoginRateLimiter()
+login_slots = BoundedSemaphore(Constants.LOGIN_MAX_CONCURRENT)
+manual_search_slots = BoundedSemaphore(Constants.MAX_MANUAL_SEARCHES)
 
 PUBLIC_ENDPOINTS = ('api.api_auth', 'api.api_auth_setup', 'api.api_public')
 "The endpoints that don't require an API key"
+
+
+def confirm_access() -> None:
+    """The user has access, so changes that would otherwise be reverted after
+    some time are fine."""
+    StartTypeHandlers.diffuse_timer(StartType.RESTART_HOSTING_CHANGES)
+    StartTypeHandlers.diffuse_timer(StartType.RESTART_DB_CHANGES)
+    return
 
 
 def auth():
     if not request.path.endswith('/cover'):
         LOGGER.debug(f'{request.method} {request.path}')
 
-    if request.endpoint not in PUBLIC_ENDPOINTS:
-        settings = Settings()
-        if settings.is_setup_required():
-            raise SetupRequired()
-
-        if not settings.is_api_key_valid(
-            request.headers.get('X-Api-Key') or request.args.get('api_key')
-        ):
-            raise ApiKeyInvalid()
-
-    if request.endpoint == 'api.api_public':
-        # Not a sign that the user has access: could be a health check
+    if request.endpoint in PUBLIC_ENDPOINTS:
+        # Not a sign that the user has access
         return
 
-    StartTypeHandlers.diffuse_timer(StartType.RESTART_HOSTING_CHANGES)
-    StartTypeHandlers.diffuse_timer(StartType.RESTART_DB_CHANGES)
+    settings = Settings()
+    if settings.is_setup_required():
+        raise SetupRequired()
 
+    if not settings.is_api_key_valid(
+        request.headers.get('X-Api-Key') or request.args.get('api_key')
+    ):
+        raise ApiKeyInvalid()
+
+    confirm_access()
     return
 
 
 @api.before_request
 def api_before_request() -> None:
-    if request.endpoint == 'api.api_database':
-        request.max_content_length = Constants.MAX_DB_UPLOAD_SIZE
-
     auth()
     return
 
@@ -241,24 +252,50 @@ def api_auth():
     if settings.is_setup_required():
         raise SetupRequired()
 
+    device_token = None
     if settings.sv.auth_password:
         username, password = _get_credentials()
         if not password:
             # The UI does this to find out if a password is needed
             raise PasswordInvalid()
 
-        retry_after = login_rate_limiter.register_attempt(ip)
-        if retry_after:
-            LOGGER.warning('Too many login attempts from %s', ip)
-            raise TooManyLoginAttempts(retry_after)
+        # The username is only checked if there is one
+        client = (
+            ip,
+            username if settings.sv.auth_username else '',
+            get_device_id(
+                request.cookies.get(Constants.LOGIN_DEVICE_COOKIE),
+                settings.sv.auth_password
+            )
+        )
+        if not login_slots.acquire(blocking=False):
+            raise TooManyLoginAttempts(1)
+        try:
+            retry_after = login_rate_limiter.register_attempt(*client)
+            if retry_after:
+                LOGGER.warning('Too many login attempts from %s', ip)
+                raise TooManyLoginAttempts(retry_after)
 
-        if not settings.check_auth(username, password):
-            raise PasswordInvalid()
+            if not settings.check_auth(username, password):
+                raise PasswordInvalid()
+        finally:
+            login_slots.release()
 
-        login_rate_limiter.clear(ip)
+        login_rate_limiter.clear(*client)
+        device_token = create_device_token(settings.sv.auth_password)
 
     LOGGER.info('Login attempt successful from %s', ip)
-    return return_api({'api_key': settings.sv.api_key})
+    confirm_access()
+    response = make_response(return_api({'api_key': settings.sv.api_key}))
+    if device_token is not None:
+        response.set_cookie(
+            Constants.LOGIN_DEVICE_COOKIE, device_token,
+            max_age=365 * 24 * 3600,
+            path=f'{Server.url_base}{Constants.API_PREFIX}/auth',
+            httponly=True,
+            samesite='Strict'
+        )
+    return response
 
 
 @api.route('/auth/setup', methods=['POST'])
@@ -273,7 +310,10 @@ def api_auth_setup():
         raise InvalidKeyValue('regenerate_api_key', regenerate_api_key)
 
     settings.setup_auth(username, password, regenerate_api_key)
+    if regenerate_api_key:
+        WebSocket().disconnect_all()
     LOGGER.info('Setup done from %s', get_client_ip(request.environ))
+    confirm_access()
     return return_api({'api_key': settings.sv.api_key}, code=201)
 
 
@@ -482,7 +522,28 @@ def api_database():
             download_name=basename(filepath)
         ), 200
 
-    else: # POST
+    elif request.is_json:
+        # File was uploaded in chunks
+        data = request.get_json()
+        if not isinstance(data, dict):
+            raise InvalidKeyValue(value=data)
+
+        for key in ('upload_id', 'copy_hosting_settings'):
+            if key not in data:
+                raise KeyNotFound(key)
+
+        if not isinstance(data['copy_hosting_settings'], bool):
+            raise InvalidKeyValue(
+                'copy_hosting_settings', data['copy_hosting_settings']
+            )
+
+        import_db(
+            finish_db_upload(data['upload_id']),
+            data['copy_hosting_settings']
+        )
+        return return_api({})
+
+    else: # POST of a form, for files up to the maximum size of a request
         if "file" not in request.files:
             raise KeyNotFound("file")
 
@@ -509,6 +570,21 @@ def api_database():
 
         import_db(save_path, copy_hosting_settings)
         return return_api({})
+
+
+@api.route('/system/database/uploads', methods=['POST'])
+def api_database_uploads():
+    return return_api({
+        'id': start_db_upload(),
+        'chunk_size': Constants.DB_UPLOAD_CHUNK_SIZE
+    }, code=201)
+
+
+@api.route('/system/database/uploads/<upload_id>', methods=['PUT'])
+def api_database_upload(upload_id: str):
+    offset = extract_key(request, 'offset')
+    size = add_to_db_upload(upload_id, offset, request.get_data())
+    return return_api({'size': size})
 
 
 @api.route('/system/database/backups', methods=['GET'])
@@ -629,6 +705,8 @@ def api_settings():
 def api_settings_api_key():
     settings = Settings()
     settings.generate_api_key()
+    # They used the old key
+    WebSocket().disconnect_all()
     return return_api(settings.get_public_settings().todict())
 
 
@@ -1195,10 +1273,24 @@ def api_convert_issue(id: int):
 
 
 # region Search + Download
+def _manual_search(
+    volume_id: int,
+    issue_id: Union[int, None] = None
+) -> List[MatchedSearchResultData]:
+    # Takes long when waiting on the indexers, so
+    # don't let it occupy all threads of the webserver
+    if not manual_search_slots.acquire(blocking=False):
+        raise TooManySearches()
+    try:
+        return manual_search(volume_id, issue_id)
+    finally:
+        manual_search_slots.release()
+
+
 @api.route('/volumes/<int:id>/manualsearch', methods=['GET'])
 def api_volume_manual_search(id: int):
     Library.get_volume(id)
-    result = manual_search(id)
+    result = _manual_search(id)
     return return_api(result)
 
 
@@ -1252,7 +1344,7 @@ def api_volume_download(id: int):
 @api.route('/issues/<int:id>/manualsearch', methods=['GET'])
 def api_issue_manual_search(id: int):
     volume_id = Library.get_issue(id).get_data().volume_id
-    result = manual_search(
+    result = _manual_search(
         volume_id,
         id
     )

@@ -40,6 +40,7 @@ from backend.implementations.file_matching import scan_files
 from backend.implementations.file_processing import mass_process_files
 from backend.implementations.matching import match_title
 from backend.implementations.root_folders import RootFolders
+from backend.implementations.seeding import refuse_protected_files
 from backend.internals.db import commit, get_db
 from backend.internals.db_models import FilesDB, GeneralFilesDB
 from backend.internals.server import (DownloadedStatusEvent,
@@ -691,6 +692,9 @@ class Volume:
 
         Args:
             new_root_folder_id (int): The root folder ID of the new root folder.
+
+        Raises:
+            FileUsedByTorrent: A file belongs to a torrent.
         """
         volume_data = self.get_data()
         if volume_data.root_folder == new_root_folder_id:
@@ -711,6 +715,7 @@ class Volume:
             current_root_folder,
             new_root_folder
         )
+        refuse_protected_files(filter(exists, file_changes))
         for old_name, new_name in file_changes.items():
             if not exists(old_name):
                 # File doesn't exist anymore. Maybe it got deleted with no R&S
@@ -764,6 +769,9 @@ class Volume:
         Args:
             new_volume_folder (Union[str, None]): The new folder, or `None` if
                 the default folder should be generated and used.
+
+        Raises:
+            FileUsedByTorrent: A file belongs to a torrent.
         """
         from backend.implementations.naming import generate_volume_folder_path
 
@@ -793,6 +801,7 @@ class Volume:
             current_volume_folder,
             new_volume_folder
         )
+        refuse_protected_files(filter(exists, file_changes))
         for old_name, new_name in file_changes.items():
             rename_file(
                 old_name,
@@ -849,6 +858,8 @@ class Volume:
         Raises:
             TaskForVolumeRunning: There is a task queued for the volume.
             VolumeDownloadedFor: There is a download queued for the volume.
+            FileUsedByTorrent: A file belongs to a torrent. Can only be raised
+                when `delete_folder` is `True`.
         """
         from backend.features.download_queue import DownloadHandler
         from backend.features.tasks import TaskHandler
@@ -868,8 +879,10 @@ class Volume:
 
         volume_data = self.get_data()
         if delete_folder and exists(volume_data.folder):
-            for f in self.get_all_files():
-                delete_file_folder(f["filepath"])
+            files = [f["filepath"] for f in self.get_all_files()]
+            refuse_protected_files(filter(exists, files))
+            for file in files:
+                delete_file_folder(file)
 
             delete_empty_child_folders(volume_data.folder)
             delete_empty_parent_folders(
@@ -1664,8 +1677,12 @@ def delete_issue_file(file_id: int) -> None:
 
     Args:
         file_id (int): The ID of the file to delete.
+
+    Raises:
+        FileUsedByTorrent: The file belongs to a torrent.
     """
     file_data = FilesDB.fetch(file_id=file_id)[0]
+    refuse_protected_files(filter(exists, (file_data["filepath"],)))
     volume_id = FilesDB.volume_of_file(file_data["filepath"])
     unmonitor_deleted_issues = Settings().sv.unmonitor_deleted_issues and volume_id
 

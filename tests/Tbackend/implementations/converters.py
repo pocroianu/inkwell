@@ -8,13 +8,15 @@ from zipfile import ZipFile
 
 from backend.base.archives import is_archive_tool_installed
 from backend.base.definitions import FileDate
-from backend.implementations.converters import ConvertersManager, cbr_to_cbz
+from backend.implementations.converters import (ConvertersManager, cbr_to_cbz,
+                                                zip_to_cbz)
 from backend.implementations.file_processing import mass_set_file_date
 from backend.internals.db import get_db
 from backend.internals.settings import Settings
 
 from ..app_case import AppTestCase
 from ..base.archives import RAR5, RAR_FILES
+from ..library_env import comic
 
 
 class LibraryTestCase(AppTestCase):
@@ -92,6 +94,35 @@ class ConverterTests(LibraryTestCase):
         formats = ConvertersManager.get_available_formats()
         self.assertFalse(formats & {'rar', 'cbr'})
         self.assertIn('cbz', formats)
+
+
+    def test_existing_file_is_not_replaced(self):
+        file = join(self.volume_folder, 'A.zip')
+        for index, target in enumerate((
+            'A.cbz', 'A (1).cbz', 'A (2).cbz'
+        )):
+            with open(file, 'wb') as f:
+                f.write(comic(index + 1))
+            result = zip_to_cbz(file)
+            self.assertEqual(result, [join(self.volume_folder, target)])
+            with open(result[0], 'rb') as f:
+                self.assertEqual(f.read(), comic(index + 1))
+
+    @skipUnless(is_archive_tool_installed(), 'bsdtar is not installed')
+    def test_existing_file_is_not_replaced_by_rar(self):
+        for name in ('A.cbz', 'A.zip'):
+            self.add_file(name, b'other file')
+        file = self.add_file('A.cbr', b64decode(RAR5))
+        self.assertEqual(
+            cbr_to_cbz(file), [join(self.volume_folder, 'A (1).cbz')]
+        )
+        self.assertEqual(
+            sorted(listdir(self.volume_folder)),
+            ['A (1).cbz', 'A.cbz', 'A.zip']
+        )
+        for name in ('A.cbz', 'A.zip'):
+            with open(join(self.volume_folder, name), 'rb') as f:
+                self.assertEqual(f.read(), b'other file')
 
 
 class FileDateTests(LibraryTestCase):

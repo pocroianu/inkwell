@@ -34,8 +34,23 @@ class Constants:
     SUB_PROCESS_TIMEOUT = 20.0 # seconds
     "Seconds to wait after interrupt until subprocess is killed"
 
-    HOSTING_THREADS = 10
+    HOSTING_THREADS = 32
     "Amount of threads for the webserver"
+
+    HOSTING_CONNECTION_LIMIT = 500
+    "Amount of connections that can be open, as a browser keeps multiple open"
+
+    WS_MAX_CLIENTS = 20
+    """
+    Amount of websocket clients (tabs) at the same time. Each of them occupies a
+    thread of the webserver, so it has to stay well below `HOSTING_THREADS`.
+    """
+
+    MAX_MANUAL_SEARCHES = 4
+    """
+    Amount of manual searches at the same time. They occupy a thread of the
+    webserver, and can take long because of the minimum time between searches.
+    """
 
     HOSTING_REVERT_TIME = 60.0 # seconds
     """
@@ -86,7 +101,28 @@ class Constants:
     "The minimum length of the password of the web-UI"
 
     LOGIN_MAX_ATTEMPTS = 10
-    "The amount of failed login attempts allowed per client within the window"
+    """
+    The amount of failed login attempts allowed per client and username within
+    the window, before they're slowed down
+    """
+
+    LOGIN_SLOWDOWN = 30.0 # seconds
+    "The time between login attempts of a client that is slowed down"
+
+    LOGIN_GLOBAL_MAX_ATTEMPTS = 100
+    """
+    The amount of failed login attempts allowed of all clients together within
+    the window, before they're slowed down
+    """
+
+    LOGIN_GLOBAL_SLOWDOWN = 1.0 # seconds
+    "The time between login attempts when all clients are slowed down"
+
+    LOGIN_MAX_CONCURRENT = 2
+    "Amount of passwords that are checked at the same time, as that's heavy"
+
+    LOGIN_DEVICE_COOKIE = "inkwell_device"
+    "Name of the cookie that tells that a browser logged in before"
 
     LOGIN_ATTEMPT_WINDOW = 300.0 # seconds
     "How long a failed login attempt counts for"
@@ -94,8 +130,14 @@ class Constants:
     MAX_REQUEST_SIZE = 8 * 1024 ** 2 # bytes
     "The maximum size of the body of a request"
 
+    MAX_UNAUTHENTICATED_REQUEST_SIZE = 64 * 1024 # bytes
+    "The maximum size of the body of a request without a valid API key"
+
     MAX_DB_UPLOAD_SIZE = 1024 ** 3 # bytes
-    "The maximum size of the body of a request that uploads a database"
+    "The maximum size of a database that is uploaded in chunks"
+
+    DB_UPLOAD_CHUNK_SIZE = 4 * 1024 ** 2 # bytes
+    "The size of the chunks in which the web-UI uploads a database"
 
     WS_PUT_TIMEOUT = 0.5 # seconds
     """
