@@ -271,6 +271,26 @@ class torrent_packs(DownloadTestCase):
         self.assertFalse(exists(source))
         self.assertEqual(self.downloaded(volume_id), ['1'])
 
+    def test_protected_torrent_always_kept(self):
+        volume_id = self.add_volume('Invincible', 2003, [1])
+        source = self.make_folder_pack({'Invincible 001 (2003).cbz': None})
+        download = self.make_download(source, volume_id)
+        download.is_protected = True
+        with patch(
+            'backend.features.post_processing.getattr',
+            side_effect=lambda obj, name, default: (
+                False if name == 'keep_torrents_seeding' else
+                getattr(obj, name, default)
+            ),
+            create=True
+        ):
+            pp = PostProcessorExternalCopySeeding(download)
+            pp.seeding()
+            pp.success()
+            pp.canceled()
+        self.assertTrue(exists(join(source, 'Invincible 001 (2003).cbz')))
+        self.assertEqual(self.downloaded(volume_id), ['1'])
+
     def test_not_enough_space(self):
         volume_id = self.add_volume('Invincible', 2003, [1])
         source = self.make_folder_pack({

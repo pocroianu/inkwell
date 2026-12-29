@@ -50,6 +50,10 @@ class PostProcessingContext:
     def keep_source(self) -> bool:
         """Whether the downloaded files belong to the torrent client and may
         never be deleted by us."""
+        if getattr(self.download, 'is_protected', False):
+            # E.g. the torrent was already in the client before we added it
+            return True
+
         return (
             self.source_is_seeding
             or self.download.identifier == DownloadClientIdentifier.TORRENT
