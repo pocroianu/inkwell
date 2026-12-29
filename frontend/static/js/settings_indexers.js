@@ -204,6 +204,40 @@ function createSearchIntervalInput(inputId) {
 	return row;
 }
 
+function getCategories(input) {
+	return input?.value.split(",").map(c => c.trim()).filter(c => c !== "");
+};
+
+function showTestError(testButton, error, message) {
+	testButton.classList.add('show-fail');
+	error.innerText = message;
+	hide([], [error]);
+};
+
+function handleTestResult(json, testButton, error) {
+	if (json.result.success)
+		testButton.classList.add('show-success');
+	else
+		showTestError(
+			testButton, error,
+			brokenClientReasonMap[json.result.description]
+		);
+	return json.result.success;
+};
+
+async function handleInvalidTest(e, testButton, error) {
+	const json = e instanceof Response
+		? await e.json().catch(() => ({}))
+		: {};
+	showTestError(
+		testButton, error,
+		json.error === 'InvalidKeyValue'
+			? `Invalid value for ${json.result.key}`
+			: 'Testing the indexer failed'
+	);
+	return false;
+};
+
 function loadEditIndexer(apiKey, indexerId) {
 	const form = document.querySelector('#edit-indexer-form tbody');
 	form.dataset.id = indexerId;
@@ -295,9 +329,7 @@ function saveEditIndexer() {
 			if (prefTable)
 				gcServicePreference = [...prefTable].map(e => e.value)
 
-			let cat = form.querySelector("#edit-cat-input")?.value.split(",")
-			if (cat && cat[0] === "")
-				cat = []
+			const cat = getCategories(form.querySelector("#edit-cat-input"))
 
 			const data = {
 				title: form.querySelector('#edit-title-input').value,
@@ -332,9 +364,7 @@ async function testEditIndexer(apiKey) {
 	if (prefTable)
 		gcServicePreference = [...prefTable].map(e => e.value)
 
-	let cat = form.querySelector("#edit-cat-input")?.value.split(",")
-	if (cat && cat[0] === "")
-		cat = []
+	const cat = getCategories(form.querySelector("#edit-cat-input"))
 
 	const data = {
 		download_type: parseInt(form.dataset.download_type),
@@ -353,18 +383,8 @@ async function testEditIndexer(apiKey) {
 
 	return await sendAPI('POST', '/indexers/test', apiKey, {}, data)
 	.then(response => response.json())
-	.then(json => {
-		if (json.result.success)
-			// Test successful
-			testButton.classList.add('show-success');
-		else {
-			// Test failed
-			testButton.classList.add('show-fail');
-			error.innerText = brokenClientReasonMap[json.result.description];
-			hide([], [error]);
-		};
-		return json.result.success;
-	});
+	.then(json => handleTestResult(json, testButton, error))
+	.catch(e => handleInvalidTest(e, testButton, error));
 };
 
 function deleteIndexer(apiKey) {
@@ -455,9 +475,7 @@ function saveAddIndexer() {
 			if (prefTable)
 				gcServicePreference = [...prefTable].map(e => e.value)
 
-			let cat = form.querySelector("#add-cat-input")?.value.split(",")
-			if (cat && cat[0] === "")
-				cat = []
+			const cat = getCategories(form.querySelector("#add-cat-input"))
 
 			const data = {
 				download_type: parseInt(form.dataset.download_type),
@@ -503,9 +521,7 @@ async function testAddIndexer(apiKey) {
 	if (prefTable)
 		gcServicePreference = [...prefTable].map(e => e.value)
 
-	let cat = form.querySelector("#add-cat-input")?.value.split(",")
-	if (cat && cat[0] === "")
-		cat = []
+	const cat = getCategories(form.querySelector("#add-cat-input"))
 
 	const data = {
 		download_type: parseInt(form.dataset.download_type),
@@ -524,17 +540,8 @@ async function testAddIndexer(apiKey) {
 
 	return await sendAPI('POST', '/indexers/test', apiKey, {}, data)
 	.then(response => response.json())
-	.then(json => {
-		if (json.result.success)
-			// Test successful
-			testButton.classList.add('show-success');
-		else
-			// Test failed
-			testButton.classList.add('show-fail');
-			error.innerText = brokenClientReasonMap[json.result.description];
-			hide([], [error]);
-		return json.result.success;
-	});
+	.then(json => handleTestResult(json, testButton, error))
+	.catch(e => handleInvalidTest(e, testButton, error));
 };
 
 const typeToList = {

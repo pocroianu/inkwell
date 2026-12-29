@@ -466,7 +466,7 @@ function addResultFlag(container, text, description) {
 
 function addManualSearch(link, web_link, indexer_id, title, force, button, api_key, issue_id=null) {
 	button.classList.remove('error');
-	button.title = 'Download';
+	setSearchError(button, null);
 	const img = button.querySelector('img');
 	img.src = `${url_base}/static/img/loading.svg`;
 	img.classList.add('spinning');
@@ -488,30 +488,40 @@ function addManualSearch(link, web_link, indexer_id, title, force, button, api_k
 		img.classList.remove('spinning');
 		img.src = `${url_base}/static/img/check.svg`;
 	})
-	.catch(e => {
-		e.json().then(json => {
-			if (json.error === "EnqueuingDownloadFailure") {
-				img.classList.remove('spinning');
-				img.src = `${url_base}/static/img/download.svg`;
-				button.classList.add('error');
-				button.title = enqueueFailureReasonMap[json.result.reason];
-			}
-			else if (json.error === "DownloadLinkRejected") {
-				img.classList.remove('spinning');
-				img.src = `${url_base}/static/img/download.svg`;
-				button.classList.add('error');
-				button.title = linkRejectedReasonMap[json.result.reason];
-			}
-			else if (json.error === "DownloadLinkBroken") {
-				img.classList.remove('spinning');
-				img.src = `${url_base}/static/img/download.svg`;
-				button.classList.add('error');
-				button.title = enqueueFailureReasonMap.link_broken;
-			}
-			else
-				console.log(json)
-		})
+	.catch(async e => {
+		const json = e instanceof Response
+			? await e.json().catch(() => ({}))
+			: {};
+		let message;
+		if (json.error === "EnqueuingDownloadFailure")
+			message = enqueueFailureReasonMap[json.result.reason];
+		else if (json.error === "DownloadLinkRejected")
+			message = linkRejectedReasonMap[json.result.reason];
+		else if (json.error === "DownloadLinkBroken")
+			message = enqueueFailureReasonMap.link_broken;
+		else
+			console.log(json.error ? json : e);
+
+		img.classList.remove('spinning');
+		img.src = `${url_base}/static/img/download.svg`;
+		button.classList.add('error');
+		setSearchError(button, message || 'Failed to add the download');
 	})
+};
+
+function setSearchError(button, message) {
+	// Tooltip isn't available on touchscreens, so also show it below the title
+	button.title = message || 'Download';
+	const container = button.closest('tr').querySelector('a').parentElement;
+	container.querySelector('.search-error')?.remove();
+	if (!message)
+		return;
+
+	const error = document.createElement('p');
+	error.classList.add('search-error', 'error');
+	error.innerText = `*${message}`;
+	container.appendChild(error);
+	error.scrollIntoView({behavior: 'smooth', block: 'nearest', inline: 'nearest'});
 };
 
 function blockManualSearch(

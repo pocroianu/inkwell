@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 300" role="img" aria-label="Inkwell">
-  <circle cx="150" cy="150" r="142" fill="#1e2340" stroke="#fff" stroke-width="8"/>
-  <path d="M150 42c22 32 33 51 33 67a33 33 0 0 1-66 0c0-16 11-35 33-67z" fill="#fff"/>
-  <path d="M112 158h76v22c26 8 42 26 42 48v0c0 13-9 20-22 20H92c-13 0-22-7-22-20v0c0-22 16-40 42-48z" fill="#7f8cff" stroke="#fff" stroke-width="8" stroke-linejoin="round"/>
-  <path d="M78 218c24-14 48 12 72 0s48-12 72 0v10c0 8-6 12-14 12H92c-8 0-14-4-14-12z" fill="#1e2340"/>
+  <circle cx="150" cy="150" r="143" fill="#1e2340" stroke="#fff" stroke-width="10"/>
+  <path d="M150 28c23 31 36 52 36 70a36 36 0 0 1-72 0c0-18 13-39 36-70z" fill="#8f9bff"/>
+  <path d="M106 150h88a10 10 0 0 1 10 10v12a10 10 0 0 1-6 9c24 9 40 27 40 48 0 14-9 21-22 21H84c-13 0-22-7-22-21 0-21 16-39 40-48a10 10 0 0 1-6-9v-12a10 10 0 0 1 10-10z" fill="#fff"/>
+  <path d="M80 220c23-16 47 12 70 0s47-16 70 0c3 10-1 14-9 14H89c-8 0-12-4-9-14z" fill="#3d4bb8"/>
 </svg>

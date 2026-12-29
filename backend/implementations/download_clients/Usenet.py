@@ -13,6 +13,7 @@ from backend.base.definitions import (DownloadClientIdentifier,
                                       DownloadService, DownloadState,
                                       DownloadType, ExternalDownload,
                                       ExternalDownloadClient)
+from backend.base.helpers import redact_url
 from backend.base.logging import LOGGER
 from backend.implementations.download_client_manager import DownloadClients
 from backend.implementations.download_clients.base import BaseDirectDownload
@@ -185,5 +186,8 @@ class UsenetDownload(ExternalDownload, BaseDirectDownload):
     def as_dict(self) -> Dict[str, Any]:
         return {
             **super().as_dict(),
+            # Contains the API key of the indexer
+            'download_link': redact_url(self._download_link),
+            'pure_link': redact_url(self._pure_link),
             'client': self.external_client.id if self._external_client else None
         }

@@ -5,8 +5,9 @@ from base64 import b64decode
 from json import dumps, loads
 from typing import Any, Dict, List
 
-from backend.base.custom_exceptions import ClientNotWorking
-from backend.base.definitions import DownloadState
+from backend.base.custom_exceptions import (ClientNotWorking,
+                                            CredentialInvalid)
+from backend.base.definitions import DownloadState, DownloadType
 from backend.implementations.external_client_manager import (ExternalClients,
                                                              join_client_path)
 from backend.implementations.torrent_file import parse_torrent
@@ -98,6 +99,18 @@ class qbittorrent_states(EnvironmentTestCase):
                 assert status
                 self.assertEqual(status['state'], state)
                 self.assertEqual(status['storage'], '/downloads/Example')
+
+
+class qbittorrent_login(EnvironmentTestCase):
+    def test_wrong_credentials(self):
+        for reply in ((200, {}, b'Fails.'), (401, {}, b'')):
+            server = FakeServer(lambda *_: reply)
+            self.addCleanup(server.close)
+            with self.subTest(code=reply[0]), \
+                    self.assertRaises(CredentialInvalid):
+                ExternalClients.clients[DownloadType.TORRENT][
+                    'qBittorrent'
+                ].test(server.url, 'user', 'wrong') # type: ignore
 
 
 class deluge(ClientTestCase):

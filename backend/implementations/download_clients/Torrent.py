@@ -347,6 +347,9 @@ class TorrentDownload(ExternalDownload, BaseDirectDownload):
     def as_dict(self) -> Dict[str, Any]:
         return {
             **super().as_dict(),
+            # Contains the API key of the indexer
+            'download_link': redact_url(self._download_link),
+            'pure_link': redact_url(self._pure_link),
             'client': self.external_client.id if self._external_client else None
         }
 

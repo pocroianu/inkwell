@@ -5,7 +5,7 @@
 }
 
 .settings-container a {
-	color: var(--accent-color);
+	color: var(--link-color);
 }
 
 /*  */
@@ -138,6 +138,7 @@
 
 #toggle-root-folder,
 #empty-download-folder,
+#export-reader-all,
 #download-logs-button,
 #mass-edit-file-date,
 #mass-edit-file-permissions,
@@ -147,7 +148,7 @@
 
 	padding: .8rem;
 	border-radius: 4px;
-	color: var(--nav-background-color);
+	color: var(--accent-text-color);
 	background-color: var(--accent-color);
 
 	font-weight: 700;
@@ -166,7 +167,7 @@
 #add-row button {
 	padding: .4rem .6rem;
 	border-radius: 4px;
-	color: var(--nav-background-color);
+	color: var(--accent-text-color);
 	background-color: var(--accent-color);
 }
 

@@ -112,6 +112,11 @@ class qBittorrent(BaseTorrentClient):
                 # Should be at least v4.1
                 raise ClientNotWorking(BrokenClientReason.VERSION_NOT_SUPPORTED)
 
+            if auth_request.status_code == 401:
+                # Older versions return code 200 without a cookie
+                LOGGER.error("Failed to authenticate for qBittorrent instance")
+                raise CredentialInvalid
+
             if not auth_request.ok:
                 LOGGER.error(
                     f"Not connected to qBittorrent instance: {auth_request.text}"

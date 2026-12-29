@@ -1,12 +1,19 @@
 # -*- coding: utf-8 -*-
 
 import unittest
+from os import makedirs
+from os.path import dirname, join
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
+from backend.implementations.pack_import import (ImportFailure,
+                                                 collect_units,
+                                                 pack_contains_wanted,
+                                                 select_units)
 from backend.implementations.torrent_releases import (clean_release_title,
                                                       get_publisher_name,
                                                       get_publisher_pack_reason,
                                                       is_vip_release,
-                                                      pack_contains_wanted,
                                                       pack_has_archives)
 from backend.implementations.volumes import Volume
 from tests.Tbackend.environment import EnvironmentTestCase
@@ -95,6 +102,58 @@ class packs(EnvironmentTestCase):
         files = ['Example Comics 002 (1939).cbz']
         self.assertFalse(self.contains(files))
         self.assertTrue(self.contains(files, 2))
+
+    def test_downloaded(self):
+        for issue in self.issues:
+            issue.monitored = issue.id == 2
+        self.issues[1].files = [{'filepath': __file__ + '.cbz'}]
+        files = ['Pack/Example Comics 002 (1939).cbz']
+        with patch('backend.implementations.pack_import.exists',
+                   return_value=True):
+            self.assertFalse(self.contains(files))
+            self.assertTrue(self.contains(files, 2))
+
+    def test_same_as_import(self):
+        "The check before downloading and the import see the same files"
+        for issue in self.issues:
+            issue.monitored = issue.id == 1
+        for name, is_match in (
+            ('001 - Example Comics 001 (1939).cbz', True),
+            ('001 Example Comics 001 (1939) (Digital).cbr', True),
+            ('001_Example_Comics_001_(1939).cbz', True),
+            ('Example Comics 001 (October 1939) (Digital).cbr', True),
+            ('1939-10 - Example Comics 001.cbz', True),
+            ('001 - 1939-10 - Example Comics 001.cbz', True),
+            ('[1939-10-31] Example Comics #1.cbz', True),
+            ('10 October/012 - Example Comics 001 (1939).cbz', True),
+            ('1999-10 - Example Comics 001.cbz', False),
+            ('001 - Other Comics 001 (1939).cbz', False),
+            ('001 - Example Comics 002 (1939).cbz', False),
+            ('TPB/Example Comics 001 (1939).cbz', False)
+        ):
+            files = [f'Pack/{name}', 'Pack/002 - Different 001 (1939).cbz']
+            with self.subTest(name), TemporaryDirectory() as folder:
+                self.assertEqual(self.contains(files), is_match)
+                self.assertEqual(self.contains(files, 1), is_match)
+
+                for file in files:
+                    makedirs(dirname(join(folder, file)), exist_ok=True)
+                    with open(join(folder, file), 'wb') as f:
+                        f.write(b'example')
+                units = collect_units(join(folder, 'Pack'), folder)
+                self.assertEqual(len(units), 2)
+                try:
+                    selection = [s.unit.name for s in select_units(
+                        units, self.volume_data, self.issues, ()
+                    )]
+                except ImportFailure:
+                    selection = []
+                self.assertEqual(selection, files[:1] if is_match else [])
+
+    def test_page_folders(self):
+        pages = [f'Pack/Example Comics 001 (1939)/{p}.jpg' for p in range(9)]
+        self.assertTrue(self.contains(pages, 1))
+        self.assertFalse(self.contains(pages, 2))
 
     def test_archives(self):
         self.assertTrue(pack_has_archives(['a/1939.ZIP']))

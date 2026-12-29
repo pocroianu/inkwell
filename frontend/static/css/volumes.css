@@ -8,7 +8,7 @@
 	justify-content: center;
 	align-items: center;
 
-	border-bottom: 1px solid var(--nav-background-color);
+	border-bottom: 1px solid var(--accent-text-color);
 }
 
 #start-search,
@@ -34,13 +34,13 @@
 	padding-block: .3rem;
 	outline: 0;
 	background-color: transparent;
-	color: var(--nav-background-color);
+	color: var(--accent-text-color);
 	font-size: .9rem;
 	transition: border 0.3s ease-out;
 }
 
 #search-input::placeholder {
-	color: var(--nav-background-color);
+	color: var(--accent-text-color);
 	transition: color 0.2s ease-out;
 }
 
@@ -313,6 +313,7 @@ main:has(#massedit-toggle:checked) .action-bar {
 }
 
 #cancel-massedit {
+	color: var(--accent-text-color);
 	background-color: var(--error-color);
 	border-color: var(--error-color);
 }

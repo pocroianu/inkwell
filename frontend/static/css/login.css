@@ -16,7 +16,7 @@ body {
 #text-container h1 {
 	margin-bottom: .5rem;
 
-	color: var(--accent-color);
+	color: var(--link-color);
 
 	font-size: min(20vw, 8rem);
 }
@@ -47,7 +47,7 @@ input {
 }
 
 input:focus {
-	border: 1px solid var(--accent-color);
+	border: 1px solid var(--link-color);
 }
 
 input::placeholder {
@@ -63,7 +63,7 @@ input:focus::placeholder {
 #login-form button {
 	padding: .5rem 1.6rem;
 	border-radius: 3px;
-	color: var(--dark-color);
+	color: var(--accent-text-color);
 	background-color: var(--accent-color);
 
 	font-size: 1.1rem;
