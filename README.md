@@ -25,8 +25,10 @@ repository, not to them.
 - **Careful with indexers.** Minimum time between searches, a pause after a rate
   limit, and no retries on releases that your account can't download.
 - **Packs.** From a pack with hundreds of files, only the monitored issues are imported.
-- **Reader folder.** Publishes clean single issues with `.metadata.json` sidecars for
-  [Grimmory](https://github.com/grimmory-tools/grimmory), and an optional webhook.
+- **Reader folder.** Publishes clean single issues for
+  [Grimmory](https://github.com/grimmory-tools/grimmory), with the metadata inside
+  (`ComicInfo.xml`) and next to (`.metadata.json`) each file, and an optional webhook.
+  A CBR file is published as CBZ. The library and torrent files are never changed.
 - **Works without a browser open.** Background work can't be stalled by a full event queue.
 - **Hardened.** A password is required, secrets are kept out of the logs, downloaded
   archives are treated as hostile, nothing loads from a CDN, and the container runs

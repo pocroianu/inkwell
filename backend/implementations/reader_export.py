@@ -22,9 +22,11 @@ from threading import Lock, RLock, Timer
 from time import sleep, time
 from typing import Any, Dict, Iterable, List, Sequence, Set, Tuple, Union
 from zipfile import BadZipFile
+from zlib import error as ZlibError
 
 from requests import RequestException, post
 
+from backend.base.archives import ArchiveError, list_archive_files
 from backend.base.atomic import (commit_new, commit_replace, copy_to_temp,
                                  has_free_space, link_to_temp, remove_quietly,
                                  write_file)
@@ -42,7 +44,10 @@ from backend.base.helpers import (batched, extract_year_from_date,
                                   first_of_subarrays, sanitize_filename)
 from backend.base.logging import LOGGER
 from backend.implementations.comicvine import ComicVine
-from backend.implementations.metadata_formats import build_reader_sidecar
+from backend.implementations.metadata_formats import (add_comicinfo_to_zip,
+                                                      build_reader_comicinfo,
+                                                      build_reader_sidecar,
+                                                      convert_rar_to_temp_zip)
 from backend.implementations.root_folders import RootFolders
 from backend.implementations.volumes import Volume
 from backend.internals.db import commit, get_db
@@ -88,6 +93,13 @@ READER_EXTENSIONS = {
 
 METADATA_COOLDOWN = 600
 "How long to leave ComicVine alone after a failure"
+
+UNREADABLE_ERRORS = (
+    ArchiveError, BadZipFile, ZlibError, EOFError,
+    # Encrypted, unsupported compression method and invalid header values
+    RuntimeError, ValueError
+)
+"Something is wrong with the archive, instead of with the disk"
 
 number_regex = compile(r'^(-?)(\d+)(.*)$')
 export_lock = RLock()
@@ -889,12 +901,93 @@ def _plan_sidecar(
     return new_hash, True
 
 
+def _is_source_unchanged(entry: ReaderFile, source_stat: stat_result) -> bool:
+    """Whether what we published still is the current version of the file in
+    the library"""
+    return (
+        entry.linked_inode == _inode(source_stat)
+        or (source_stat.st_size, source_stat.st_mtime_ns)
+        == (entry.source_size, entry.source_mtime)
+    )
+
+
+def _get_target(
+    plan: PlannedFile,
+    entry: Union[ReaderFile, None],
+    source_stat: stat_result,
+    embed: bool
+) -> str:
+    """Determine the path of the published file. That's a CBZ file for a CBR
+    file if we put metadata in it, because that's not possible in a CBR file.
+    What's already published isn't converted afterwards, because the reader
+    application would see it as a different book.
+
+    Args:
+        plan (PlannedFile): What to publish.
+        entry (Union[ReaderFile, None]): The manifest entry, if it's already
+            published.
+        source_stat (stat_result): The status of the file in the library.
+        embed (bool): Whether metadata is put in the file.
+
+    Returns:
+        str: The path.
+    """
+    if plan.extension != '.cbr':
+        return plan.target
+
+    if (
+        entry is not None
+        and lexists(entry.filepath)
+        and _is_source_unchanged(entry, source_stat)
+    ):
+        is_converted = entry.filepath.endswith('.cbz')
+    else:
+        is_converted = embed
+
+    if is_converted:
+        return plan.target[:-len(plan.extension)] + '.cbz'
+    return plan.target
+
+
+def _copy_with_metadata(plan: PlannedFile, xml: str, folder: str) -> str:
+    """Copy a CBZ or CBR file to a hidden CBZ file with metadata in it.
+
+    Args:
+        plan (PlannedFile): What to publish.
+        xml (str): The ComicInfo xml.
+        folder (str): The folder to put the hidden file in.
+
+    Returns:
+        str: The path to the hidden file.
+    """
+    if plan.extension == '.cbr':
+        return convert_rar_to_temp_zip(xml, plan.source, folder)
+
+    temp_file = copy_to_temp(plan.source, folder)
+    try:
+        add_comicinfo_to_zip(xml, temp_file)
+    except BaseException:
+        remove_quietly(temp_file)
+        raise
+    return temp_file
+
+
+def _get_needed_space(plan: PlannedFile, source_size: int, embed: bool) -> int:
+    if not embed:
+        return source_size
+    if plan.extension == '.cbr':
+        return sum(list_archive_files(plan.source).values())
+    # There are two copies for a moment
+    return source_size * 2
+
+
 def _publish_file(
     plan: PlannedFile,
     entry: Union[ReaderFile, None],
     sidecar_content: Union[bytes, None],
     reader_folder: str,
-    volume_comicvine_id: int
+    volume_comicvine_id: int,
+    embed_metadata: bool = True
 ) -> bool:
     """Make sure that a file is in the reader folder and is up to date.
 
@@ -906,13 +999,24 @@ def _publish_file(
             or `None` if there shouldn't be one.
         reader_folder (str): The reader folder.
         volume_comicvine_id (int): The CV ID of the volume.
+        embed_metadata (bool, optional): Also put the metadata inside the file,
+            if that's possible.
+            Defaults to True.
 
     Returns:
         bool: Whether something changed.
     """
-    target = plan.target
     changed = False
     source_stat = stat(plan.source)
+    link_mode = Settings().sv.reader_link_mode
+    embed = (
+        embed_metadata
+        and sidecar_content is not None
+        and plan.extension in ('.cbz', '.cbr')
+        # It's the same file as the one in the library
+        and link_mode != ReaderLinkMode.HARDLINK
+    )
+    target = _get_target(plan, entry, source_stat, embed)
 
     if entry is not None and entry.filepath != target:
         if _move_published(entry, target):
@@ -949,16 +1053,16 @@ def _publish_file(
         LOGGER.error('Not publishing file outside of reader folder: %s', target)
         return False
 
-    needs_file = not exists_now or entry is None or (
-        entry.linked_inode != _inode(source_stat)
-        and (source_stat.st_size, source_stat.st_mtime_ns)
-        != (entry.source_size, entry.source_mtime)
+    needs_file = (
+        not exists_now
+        or entry is None
+        or not _is_source_unchanged(entry, source_stat)
     )
 
     temp_file, linked_inode = None, None
     try:
         if needs_file:
-            if Settings().sv.reader_link_mode == ReaderLinkMode.HARDLINK:
+            if link_mode == ReaderLinkMode.HARDLINK:
                 try:
                     temp_file = link_to_temp(plan.source, dirname(target))
                     linked_inode = _inode(source_stat)
@@ -966,13 +1070,37 @@ def _publish_file(
                     LOGGER.debug('Hardlinking not possible, so copying')
 
             if temp_file is None:
-                if not has_free_space(reader_folder, source_stat.st_size):
-                    LOGGER.error(
-                        'Not enough free space to publish file: %s', target
-                    )
-                    return changed
+                try:
+                    if not has_free_space(
+                        reader_folder,
+                        _get_needed_space(plan, source_stat.st_size, embed)
+                    ):
+                        LOGGER.error(
+                            'Not enough free space to publish file: %s', target
+                        )
+                        return changed
 
-                temp_file = copy_to_temp(plan.source, dirname(target))
+                    if embed and sidecar_content is not None:
+                        temp_file = _copy_with_metadata(
+                            plan, build_reader_comicinfo(sidecar_content),
+                            dirname(target)
+                        )
+                    else:
+                        temp_file = copy_to_temp(plan.source, dirname(target))
+
+                except UNREADABLE_ERRORS as e:
+                    if not embed:
+                        raise
+                    LOGGER.warning(
+                        'Publishing file without metadata in it, because it '
+                        "can't be added to %s: %s", plan.source, e
+                    )
+                    return _publish_file(
+                        plan, entry, sidecar_content,
+                        reader_folder, volume_comicvine_id,
+                        embed_metadata=False
+                    ) or changed
+
                 try:
                     chmod(temp_file, 0o644)
                 except OSError:

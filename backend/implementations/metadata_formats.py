@@ -1,24 +1,27 @@
 # -*- coding: utf-8 -*-
 
 from datetime import datetime
-from json import JSONDecodeError, dumps, load
+from json import JSONDecodeError, dumps, load, loads
 from math import isfinite
+from os import stat, utime
 from os.path import basename, dirname, isdir, isfile, join, splitext
 from re import match, sub
 from shutil import copyfileobj, copystat
 from typing import Dict, List, Union, cast
 from xml.etree import ElementTree  # nosec B405 # only used to create XML
-from zipfile import ZipFile
+from zipfile import ZipFile, ZipInfo
 
 from bs4 import BeautifulSoup
 from defusedxml import ElementTree as DefusedElementTree
 
 from backend.base.archives import (ArchiveError, list_archive,
+                                   list_archive_files, open_from_archive,
                                    read_from_archive)
 from backend.base.atomic import (commit_replace, copy_ownership, copy_to_temp,
                                  remove_quietly, temp_filepath, write_file)
 from backend.base.definitions import (SV_TO_SHORT_TERM, Constants,
-                                      ExtendedIssueFileMetadata, IssueData,
+                                      ExtendedIssueFileMetadata,
+                                      FileConstants, IssueData,
                                       IssueFileMetadata, VolumeData,
                                       VolumeFileMetadata)
 from backend.base.files import (create_folder, extensionless_filepath,
@@ -452,7 +455,123 @@ def export_volume_cover_file(cover: bytes, volume_folder: str) -> None:
     return
 
 
-def _export_to_zip(xml: str, filepath: str) -> None:
+def build_reader_comicinfo(sidecar: bytes) -> str:
+    """Build the ComicInfo xml with the same metadata as the JSON metadata file
+    next to a published comic file. Grimmory only reads that file when it's
+    asked to, but reads this one when the comic is added.
+
+    Args:
+        sidecar (bytes): The JSON, as built by `build_reader_sidecar()`.
+
+    Returns:
+        str: The resulting ComicInfo xml.
+    """
+    metadata = loads(sidecar)["metadata"]
+    series = metadata["series"]
+    comicvine_id = metadata["identifiers"]["comicvineId"]
+    year, month, day = (
+        str(int(part)) if part else None
+        for part in (metadata.get("publishedDate") or "--").split("-")
+    )
+
+    # The order is defined by the schema
+    fields = {
+        "Title": metadata["title"],
+        "Series": series["name"],
+        "Number": series.get("number"),
+        "Count": series.get("total"),
+        "Summary": metadata.get("description"),
+        "Notes": f"Exported by Inkwell. [CVID {comicvine_id}]",
+        "Year": year,
+        "Month": month,
+        "Day": day,
+        "Writer": ", ".join(metadata.get("authors", [])),
+        "Publisher": metadata.get("publisher"),
+        "Web": f"https://comicvine.gamespot.com/issue/{comicvine_id}/"
+    }
+
+    xml_root = ElementTree.Element("ComicInfo")
+    for key, value in fields.items():
+        if value is None or value == "":
+            continue
+        ElementTree.SubElement(xml_root, key).text = sub(
+            # Not allowed in XML, not even when escaped
+            r'[^\t\n\r\x20-\uD7FF\uE000-\uFFFD\U00010000-\U0010FFFF]', '',
+            str(value)
+        )
+    ElementTree.indent(xml_root, space='  ')
+
+    return ElementTree.tostring(
+        xml_root,
+        encoding='utf-8',
+        xml_declaration=True
+    ).decode("utf-8")
+
+
+def _is_comicinfo(name: str) -> bool:
+    return basename(name.replace('\\', '/')).lower() == "comicinfo.xml"
+
+
+def add_comicinfo_to_zip(xml: str, filepath: str) -> None:
+    """Put the metadata into a zip file, instead of any metadata that is
+    already in there.
+
+    Args:
+        xml (str): The ComicInfo xml.
+        filepath (str): The path to the zip file.
+    """
+    _export_to_zip(xml, filepath, any_folder=True)
+    return
+
+
+def convert_rar_to_temp_zip(xml: str, filepath: str, folder: str) -> str:
+    """Make a zip file with the contents of a rar file and the metadata. The
+    rar file is only ever read.
+
+    Args:
+        xml (str): The ComicInfo xml.
+        filepath (str): The path to the rar file.
+        folder (str): The folder to put the resulting hidden file in.
+
+    Raises:
+        ArchiveError: Not everything in the rar file can be read.
+
+    Returns:
+        str: The path to the hidden file.
+    """
+    files = list_archive_files(filepath)
+    if any(
+        name not in files
+        and name.lower().endswith(FileConstants.IMAGE_EXTENSIONS)
+        for name in list_archive(filepath)
+    ):
+        raise ArchiveError(f"RAR file contains links: {filepath}")
+
+    source_stat = stat(filepath)
+    temp_file = temp_filepath(folder)
+    try:
+        with ZipFile(temp_file, "x") as target_zip:
+            for name in files:
+                if _is_comicinfo(name):
+                    continue
+                with open_from_archive(filepath, name, folder) as source, \
+                    target_zip.open(ZipInfo(name), "w", force_zip64=True) \
+                    as target:
+                    copyfileobj(source, target, 2 ** 20) # type: ignore
+            target_zip.writestr(ZipInfo("ComicInfo.xml"), xml)
+
+        utime(temp_file, ns=(source_stat.st_atime_ns, source_stat.st_mtime_ns))
+    except BaseException:
+        remove_quietly(temp_file)
+        raise
+    return temp_file
+
+
+def _export_to_zip(
+    xml: str,
+    filepath: str,
+    any_folder: bool = False
+) -> None:
     """Put the metadata into a ComicInfo.xml file inside the zip. Handles both
     when the file doesn't contain one yet and when it does. The file is replaced
     instead of changed, because there could be hardlinks to it that shouldn't
@@ -461,10 +580,18 @@ def _export_to_zip(xml: str, filepath: str) -> None:
     Args:
         xml (str): The ComicInfo xml.
         filepath (str): The path to the zip file.
+        any_folder (bool, optional): Also replace the metadata files that are
+            in a folder inside the zip.
+            Defaults to False.
     """
+    def is_metadata_file(name: str) -> bool:
+        return name.lower() == "comicinfo.xml" or (
+            any_folder and _is_comicinfo(name)
+        )
+
     with ZipFile(filepath, "r") as source_zip:
         has_metadata_file = any(
-            existing_file.lower() == "comicinfo.xml"
+            is_metadata_file(existing_file)
             for existing_file in source_zip.namelist()
         )
 
@@ -473,7 +600,7 @@ def _export_to_zip(xml: str, filepath: str) -> None:
         if not has_metadata_file:
             temp_file = copy_to_temp(filepath, dirname(filepath))
             with ZipFile(temp_file, "a") as zip:
-                zip.writestr("ComicInfo.xml", xml)
+                zip.writestr(ZipInfo("ComicInfo.xml"), xml)
 
         else:
             with ZipFile(filepath, "r") as source_zip, \
@@ -481,7 +608,7 @@ def _export_to_zip(xml: str, filepath: str) -> None:
 
                 target_zip.comment = source_zip.comment
                 for item in source_zip.infolist():
-                    if item.filename.lower() == "comicinfo.xml":
+                    if is_metadata_file(item.filename):
                         continue
                     if item.is_dir():
                         target_zip.writestr(item, b"")
@@ -490,7 +617,7 @@ def _export_to_zip(xml: str, filepath: str) -> None:
                         item, "w", force_zip64=item.file_size > 2 ** 30
                     ) as target:
                         copyfileobj(source, target, 2 ** 20)
-                target_zip.writestr("ComicInfo.xml", xml)
+                target_zip.writestr(ZipInfo("ComicInfo.xml"), xml)
 
         copystat(filepath, temp_file)
         copy_ownership(filepath, temp_file)

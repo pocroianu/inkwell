@@ -1,13 +1,18 @@
 import unittest
+from base64 import b64decode
 from json import dumps, load, loads
 from os import remove, rename, stat
 from os.path import exists, join
 from sqlite3 import OperationalError
 from stat import S_IMODE
+from unittest import skipUnless
 from unittest.mock import AsyncMock, MagicMock, patch
+from xml.etree import ElementTree
+from zipfile import BadZipFile, ZipFile
 
 from requests import ConnectionError
 
+from backend.base.archives import ArchiveError, is_archive_tool_installed
 from backend.base.custom_exceptions import (FolderNotFound, InvalidKeyValue,
                                             MetadataSourceDataEntryNotFound,
                                             MetadataSourceNotWorking,
@@ -23,6 +28,7 @@ from backend.implementations.root_folders import RootFolders
 from backend.implementations.volumes import Volume, delete_issue_file
 from backend.internals.db import commit, get_db
 from backend.internals.settings import Settings
+from tests.Tbackend.base.archives import RAR4, RAR5, RAR_FILES
 from tests.Tbackend.library_env import LibraryTestCase, comic
 
 
@@ -77,6 +83,13 @@ class ReaderTestCase(LibraryTestCase):
     def sidecar(self, name):
         with open(join(self.reader, name + '.metadata.json')) as f:
             return load(f)
+
+    def comicinfo(self, index=0):
+        with ZipFile(join(self.reader, self.comics()[index])) as zip:
+            names = [n for n in zip.namelist() if 'comicinfo' in n.lower()]
+            self.assertEqual(names, ['ComicInfo.xml'])
+            root = ElementTree.fromstring(zip.read('ComicInfo.xml'))
+        return {e.tag: e.text for e in root}
 
     def file_id(self, issue_number='1'):
         return get_db().execute("""
@@ -145,8 +158,8 @@ class publishing(ReaderTestCase):
             comic(20)
         )
         attempt()
-        with open(join(self.reader, self.comics()[0]), 'rb') as f:
-            self.assertEqual(f.read(), comic(20))
+        with ZipFile(join(self.reader, self.comics()[0])) as zip:
+            self.assertEqual(len(zip.namelist()), 21)
         # Different name
         get_db().execute("UPDATE volumes SET title = 'Other';")
         commit()
@@ -364,11 +377,12 @@ class publishing(ReaderTestCase):
             'Vincible (2003)/Vincible #001 (2003).cbz',
             'Vincible (2003)/Vincible #001 (2003).metadata.json'
         ])
-        with open(join(self.reader, self.comics()[0]), 'rb') as f:
-            self.assertEqual(f.read(), comic(30))
+        with ZipFile(join(self.reader, self.comics()[0])) as zip:
+            self.assertEqual(len(zip.namelist()), 31)
         self.assertEqual(
             self.sidecar(self.comics()[0][:-4])['metadata']['description'], 'New'
         )
+        self.assertEqual(self.comicinfo()['Summary'], 'New')
 
     def test_not_inside_volume_folder(self):
         volume_id = self.invincible(1)
@@ -419,8 +433,8 @@ class removing(ReaderTestCase):
             f['id'] for f in Volume(volume_id).get_all_files()
             if f['filepath'].endswith('Invincible 001.cbz')
         ))
-        with open(join(self.reader, self.comics()[0]), 'rb') as f:
-            self.assertEqual(f.read(), comic())
+        with ZipFile(join(self.reader, self.comics()[0])) as zip:
+            self.assertEqual(len(zip.namelist()), 11)
 
     def test_deleting_volume(self):
         volume_id = self.invincible(2)
@@ -592,6 +606,134 @@ class sidecars(ReaderTestCase):
         export_volume(volume_id)
         self.assertEqual(len(self.tree(self.reader)), 1)
         self.fetch.assert_not_awaited()
+
+
+class embedded_metadata(ReaderTestCase):
+    def library_file(self, name):
+        with open(join(self.root, 'Volume Invincible', name), 'rb') as f:
+            return f.read()
+
+    def test_same_as_sidecar(self):
+        volume_id = self.invincible(2)
+        get_db().execute(
+            "UPDATE issues SET description = '<p>A \x01& <b>B</b></p>';"
+        )
+        commit()
+        export_volume(volume_id)
+        sidecar = self.sidecar('Invincible (2003)/Invincible #001 (2003)')
+        metadata = sidecar['metadata']
+        cv_id = metadata['identifiers']['comicvineId']
+        self.assertEqual(self.comicinfo(), {
+            'Title': metadata['title'],
+            'Series': metadata['series']['name'],
+            'Number': '1',
+            'Count': '2',
+            'Summary': 'A & B',
+            'Notes': f'Exported by Inkwell. [CVID {cv_id}]',
+            'Year': '2003', 'Month': '1', 'Day': '22',
+            'Writer': 'Writer, Second Writer',
+            'Publisher': metadata['publisher'],
+            'Web': f'https://comicvine.gamespot.com/issue/{cv_id}/'
+        })
+        # Library is left alone
+        self.assertEqual(self.library_file('Invincible 001 (2003).cbz'), comic())
+
+    def test_replaces_other_metadata(self):
+        volume_id = self.add_volume('Invincible', 2003, [1])
+        self.add_files(volume_id, 'Invincible 001.cbz')
+        source = join(self.root, 'Volume Invincible', 'Invincible 001.cbz')
+        with ZipFile(source, 'a') as zip:
+            zip.writestr('comicinfo.xml', '<ComicInfo/>')
+            zip.writestr('sub/ComicInfo.xml', '<ComicInfo/>')
+        export_volume(volume_id)
+        self.assertEqual(self.comicinfo()['Number'], '1')
+        with ZipFile(source) as zip:
+            self.assertIn('sub/ComicInfo.xml', zip.namelist())
+
+    def test_disabled(self):
+        volume_id = self.invincible(1)
+        self.settings(export_reader_sidecar=False)
+        export_volume(volume_id)
+        with open(join(self.reader, self.comics()[0]), 'rb') as f:
+            self.assertEqual(f.read(), comic())
+
+    def test_changed_metadata_keeps_file(self):
+        volume_id = self.invincible(1)
+        export_volume(volume_id)
+        published = join(self.reader, self.comics()[0])
+        before = stat(published)
+        get_db().execute("UPDATE issues SET description = 'New';")
+        commit()
+        self.assertEqual(export_volume(volume_id), (1, 0))
+        self.assertEqual(stat(published).st_ino, before.st_ino)
+        self.assertEqual(export_volume(volume_id), (0, 0))
+
+    def test_damaged_zip_is_published_as_is(self):
+        volume_id = self.invincible(1)
+        with patch.object(
+            reader_export, 'add_comicinfo_to_zip', side_effect=BadZipFile
+        ):
+            self.assertEqual(export_volume(volume_id), (1, 0))
+        with open(join(self.reader, self.comics()[0]), 'rb') as f:
+            self.assertEqual(f.read(), comic())
+        self.assertEqual(export_volume(volume_id), (0, 0))
+
+    @skipUnless(is_archive_tool_installed(), 'bsdtar is not installed')
+    def test_cbr(self):
+        for number, content in enumerate((RAR4, RAR5), 1):
+            # Links can't be read, but aren't pages either
+            with self.subTest(number):
+                volume_id = self.add_volume(f'Comic {number}', 2003, [1])
+                name = f'Comic {number} 001.cbr'
+                self.add_files(volume_id, name, content=b64decode(content))
+                self.assertEqual(export_volume(volume_id), (1, 0))
+                self.assertEqual(
+                    self.comics()[number - 1],
+                    f'Comic {number} (2003)/Comic {number} #001 (2003).cbz'
+                )
+                self.assertEqual(self.comicinfo(number - 1)['Number'], '1')
+                with ZipFile(
+                    join(self.reader, self.comics()[number - 1])
+                ) as zip:
+                    self.assertIsNone(zip.testzip())
+                    for page, expected in RAR_FILES.items():
+                        if page != 'ComicInfo.xml':
+                            self.assertEqual(zip.read(page), expected)
+                self.assertEqual(export_volume(volume_id), (0, 0))
+
+    @skipUnless(is_archive_tool_installed(), 'bsdtar is not installed')
+    def test_unreadable_cbr(self):
+        volume_id = self.add_volume('Invincible', 2003, [1])
+        rar = b64decode(RAR5)
+        self.add_files(volume_id, 'Invincible 001.cbr', content=rar)
+        export_volume(volume_id)
+        self.assertEqual(
+            self.comics(), ['Invincible (2003)/Invincible #001 (2003).cbz']
+        )
+
+        # New version of the file can't be converted, so it's a CBR again
+        self.add_files(volume_id, 'Invincible 001.cbr', content=rar + b'0')
+        with patch.object(
+            reader_export, 'convert_rar_to_temp_zip', side_effect=ArchiveError
+        ):
+            self.assertEqual(export_volume(volume_id), (1, 0))
+        self.assertEqual(self.tree(self.reader), [
+            'Invincible (2003)/Invincible #001 (2003).cbr',
+            'Invincible (2003)/Invincible #001 (2003).metadata.json'
+        ])
+
+        # What's already published isn't converted
+        self.assertEqual(export_volume(volume_id), (0, 0))
+        self.assertEqual(
+            self.comics(), ['Invincible (2003)/Invincible #001 (2003).cbr']
+        )
+
+        # Unless it's gone
+        remove(join(self.reader, self.comics()[0]))
+        export_volume(volume_id)
+        self.assertEqual(
+            self.comics(), ['Invincible (2003)/Invincible #001 (2003).cbz']
+        )
 
 
 class webhook(LibraryTestCase):

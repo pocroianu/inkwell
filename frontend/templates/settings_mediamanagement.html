@@ -195,10 +195,10 @@
 						</td>
 					</tr>
 					<tr>
-						<th><label for="reader-sidecar-input">Export Metadata Files</label></th>
+						<th><label for="reader-sidecar-input">Export Metadata</label></th>
 						<td>
 							<input type="checkbox" id="reader-sidecar-input">
-							<p>Put a JSON metadata file, as supported by Grimmory, next to each published file. Metadata files that are changed by something else are not overwritten.</p>
+							<p>Put the metadata inside each published CBZ and CBR file, as ComicInfo.xml, and in a JSON file next to it, as supported by Grimmory. A CBR file is published as CBZ file. The files in the library are not changed. When the metadata changes later on, only the JSON file is updated, unless it was changed by something else. With hardlinks, only the JSON file is made.</p>
 						</td>
 					</tr>
 					<tr>
