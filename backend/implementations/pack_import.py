@@ -56,7 +56,7 @@ if TYPE_CHECKING:
 
 # autopep8: off
 chronology_regex = compile(r'^\d{1,4}(?:\s*[\-\._]+\s*|(?<=^0\d)\s+|(?<=^0\d\d)\s+|(?<=^0\d\d\d)\s+)(?=\D*[a-z].*\d)', IGNORECASE)
-date_prefix_regex = compile(r'^(?:\d{1,4}\s*[\-\._]+\s*)?[\(\[]?((?:18|19|20)\d{2}[\-\._](?:0[1-9]|1[0-2]))(?:[\-\._]\d{2})?[\)\]]?[\s\-\._]+(?=\D*[a-z].*\d)', IGNORECASE)
+date_prefix_regex = compile(r'^(?:\d{1,4}\s*[\-\._]+\s*)?[\(\[]?((?:18|19|20)\d{2})[\-\._]?(0[1-9]|1[0-2])(?:[\-\._]\d{2})?[\)\]]?[\s\-\._]+(?=\D*[a-z].*\d)', IGNORECASE)
 variant_regex = compile(r'\b(?:variants?|virgin|textless|(?<!\d\s)covers|covers?[\s\-_]only)\b', IGNORECASE)
 collection_folder_regex = compile(r'\b(?:tpbs?|trades?|trade[\s\-_]?paper[\s\-_]?backs?|omnibus(?:es)?|compendi(?:um|ums|a)|hard[\s\-_]?covers|collected[\s\-_]editions?|spin[\s\-_]?offs?)\b', IGNORECASE)
 # autopep8: on
@@ -383,6 +383,8 @@ def _remove_order_prefix(name: str) -> str:
     'Example Comics 001 (1939)'
     >>> _remove_order_prefix("1939-10 - Example Comics 001")
     'Example Comics 001 (1939-10)'
+    >>> _remove_order_prefix("193910 Example Comics v1 001")
+    'Example Comics v1 001 (1939-10)'
     ```
 
     Args:
@@ -395,7 +397,7 @@ def _remove_order_prefix(name: str) -> str:
     date = date_prefix_regex.match(name)
     if date is None:
         return name
-    return f'{name[date.end():]} ({date.group(1)})'
+    return f'{name[date.end():]} ({date.group(1)}-{date.group(2)})'
 
 
 def _filename_data_options(unit: ComicUnit) -> List[FilenameData]:

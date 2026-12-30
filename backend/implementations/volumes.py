@@ -49,6 +49,9 @@ from backend.internals.settings import Settings
 
 # autopep8: off
 ONE_DAY = timedelta(days=1)
+FIRST_TPB_YEAR = 1970
+"Comics weren't sold as trade paperbacks before this"
+
 THIRTY_DAYS = timedelta(days=30)
 split_regex = compile(r'(?<!vs)(?<!r\.i\.p)(?:(?<=[\.!\?])\s|(?<=[\.!\?]</p>)(?!$))', IGNORECASE)
 remove_link_regex = compile(r'<a[^>]*>.*?</a>', IGNORECASE)
@@ -1375,6 +1378,14 @@ def determine_special_version(volume_id: int) -> SpecialVersion:
 
         if annual_regex.search(first_sentence):
             return SpecialVersion.NORMAL
+
+    if (
+        one_issue
+        and extract_year_from_date(issues[0].date, FIRST_TPB_YEAR)
+            < FIRST_TPB_YEAR
+    ):
+        # E.g. Marvel Comics (1939) or Amazing Fantasy (1962)
+        return SpecialVersion.NORMAL
 
     if one_issue and issues[0].date:
         thirty_plus_days_ago = (

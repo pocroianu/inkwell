@@ -263,6 +263,24 @@ class searching(TorznabTestCase):
         self.assertLessEqual(len(self.queries), 8)
         self.assertNotIn('example 1939', self.queries)
 
+    def test_leechers(self):
+        def attributes(**values: str) -> str:
+            return ''.join(
+                f'<torznab:attr name="{k}" value="{v}" />'
+                for k, v in values.items()
+            )
+
+        self.items = [
+            build_item('Example Comics #1 (1939)', n, extra=extra)
+            for n, extra in enumerate((
+                attributes(seeders='96', peers='98'), attributes(peers='3'), ''
+            ))
+        ]
+        self.assertEqual(
+            {(r['seeders'], r['leechers']) for r in manual_search(1, 1)},
+            {(96, 2), (None, 3), (None, None)}
+        )
+
     def test_pack_candidates(self):
         self.items = [
             build_item('Complete Example Chronology 1939', 1),

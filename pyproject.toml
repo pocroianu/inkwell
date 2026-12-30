@@ -1,6 +1,6 @@
 [project]
 name = "Inkwell"
-version = "0.1.0"
+version = "0.1.1"
 description = "Inkwell builds and manages a comic library. A fork of Kapowarr."
 authors = [
     {name = "Cas van Tijn (Kapowarr)"},

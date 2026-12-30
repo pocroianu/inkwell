@@ -16,6 +16,7 @@ from backend.features.post_processing import (PostProcessor,
                                               PostProcessorExternalComplete,
                                               PostProcessorExternalCopySeeding)
 from backend.implementations import pack_import
+from backend.implementations.volumes import determine_special_version
 from backend.internals.db import commit, get_db
 from backend.internals.status import StatusHandlers
 from tests.Tbackend.base.archives import RAR5
@@ -140,6 +141,49 @@ class torrent_packs(DownloadTestCase):
         pp.success()
         self.assertEqual(self.snapshot(source), before)
         self.assertEqual(self.tree(self.downloads), [])
+
+    def test_one_issue_volume_is_probably_tpb(self):
+        volume_id = self.add_volume('Example', 2003, [1], date='2003-12-01')
+        self.assertEqual(
+            determine_special_version(volume_id), SpecialVersion.TPB
+        )
+
+    def test_chronology_pack_with_compact_dates(self):
+        for title, year, number, wanted in (
+            ('Marvel Comics', 1939, 1,
+             '193910 Marvel Comics v1 001.cbz'),
+            ('Marvel Mystery Comics', 1939, 2,
+             '193912 Marvel Mystery Comics v1 002.cbz'),
+            ('Fantastic Four', 1961, 1,
+             '196111 Fantastic Four v1 001.cbz')
+        ):
+            with self.subTest(title=title):
+                volume_id = self.add_volume(
+                    title, year, [number], date=f'{year}-12-01'
+                )
+                # Old volumes with one issue used to be seen as a TPB
+                self.assertEqual(
+                    determine_special_version(volume_id), SpecialVersion.NORMAL
+                )
+                source = self.make_folder_pack({
+                    file: comic(filler=file) for file in (
+                        '193910 Marvel Comics v1 001.cbz',
+                        '193912 Marvel Mystery Comics v1 002.cbz',
+                        '196111 Fantastic Four v1 001.cbz',
+                        '199801 Fantastic Four v3 001.cbz'
+                    )
+                }, f'Chronology for {title}')
+                issue_id = self.issue_ids(volume_id)[str(number)]
+                PostProcessorExternalCopySeeding(self.make_download(
+                    source, volume_id, issue_id=issue_id
+                )).seeding()
+
+                self.assertEqual(self.downloaded(volume_id), [str(number)])
+                file, = self.library(volume_id)
+                with open(
+                    join(self.root, f'Volume {title}', file), 'rb'
+                ) as f:
+                    self.assertEqual(f.read(), comic(filler=wanted))
 
     def test_first_ten_of_run_with_trades_and_variants(self):
         volume_id = self.add_volume(

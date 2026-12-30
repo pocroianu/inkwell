@@ -189,7 +189,10 @@ class TorznabIndexer(BaseIndexerClient):
 
         # Seeders/Leechers
         seeders = parse_feed_number(torznab_keys.get("seeders"))
+        # The peers are the seeders and leechers together
         leechers = parse_feed_number(torznab_keys.get("peers"))
+        if leechers is not None:
+            leechers = max(leechers - (seeders or 0), 0)
 
         # Extract title without author if it's available, as they could be hard
         # to tell apart
